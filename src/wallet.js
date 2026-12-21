@@ -13,8 +13,7 @@ export function sinceDate(since, days = 1) {
   return new Date(parsed).toISOString();
 }
 
-export function reconcile(transactions, journal, since) {
-  const byType = new Map();
+function walletFees(transactions, journal, since) {
   const linked = new Map();
   const tradeIds = new Set(transactions.flatMap((trade) => [trade.transaction_id, trade.journal_ref_id]).map(String));
   const period = { broker_fees_isk: 0, sales_taxes_isk: 0, provider_fees_isk: 0, net_escrow_movements_isk: 0, identified_relisting_fees_isk: 0 };
@@ -35,16 +34,29 @@ export function reconcile(transactions, journal, since) {
     if (entry.ref_type === 'market_escrow') period.net_escrow_movements_isk += amount;
   }
 
+  return { linked, period };
+}
+
+export function reconcile(transactions, journal, since, personalRecords) {
+  const primary = transactions.filter((trade) => trade.is_personal !== false);
+  const { linked, period } = walletFees(primary, journal, since);
+  let trades = primary.map((trade) => ({ trade, feeLookup: linked, report: true }));
+  if (personalRecords) {
+    const primaryIds = new Set(primary.map((trade) => String(trade.transaction_id)));
+    const personal = personalRecords.transactions.filter((trade) => trade.is_personal !== false && !primaryIds.has(String(trade.transaction_id)));
+    const { linked: personalFees } = walletFees(personal, personalRecords.journal, since);
+    trades = trades.concat(personal.map((trade) => ({ trade, feeLookup: personalFees, report: false })));
+  }
+  const byType = new Map();
   const sales = new Map();
-  for (const trade of [...transactions].sort(oldestFirst)) {
-    if (trade.is_personal === false) continue;
+  for (const { trade, feeLookup, report } of trades.sort((a, b) => oldestFirst(a.trade, b.trade))) {
     const { type_id, quantity, unit_price, is_buy } = trade;
     if (!Number.isSafeInteger(quantity) || quantity <= 0 || !Number.isFinite(unit_price)) continue;
     if (!byType.has(type_id)) byType.set(type_id, { lots: [], head: 0 });
     const pool = byType.get(type_id);
     // CCP journal contexts can reference either the transaction or its market journal row.
-    const fee = (linked.get(String(trade.transaction_id)) || 0)
-      + (String(trade.transaction_id) === String(trade.journal_ref_id) ? 0 : (linked.get(String(trade.journal_ref_id)) || 0));
+    const fee = (feeLookup.get(String(trade.transaction_id)) || 0)
+      + (String(trade.transaction_id) === String(trade.journal_ref_id) ? 0 : (feeLookup.get(String(trade.journal_ref_id)) || 0));
     if (is_buy) {
       pool.lots.push({ quantity, cost: (cents(unit_price) * quantity + fee) / quantity });
       continue;
@@ -59,7 +71,7 @@ export function reconcile(transactions, journal, since) {
       remaining -= units;
       if (!lot.quantity) pool.head += 1;
     }
-    if (trade.date < since) continue;
+    if (!report || trade.date < since) continue;
     const matched = quantity - remaining;
     const rollup = sales.get(type_id) || { type_id, sold_units: 0, matched_units: 0, unmatched_units: 0, sales_proceeds_isk: 0, matched_acquisition_cost_isk: 0, matched_sales_fees_isk: 0, realized_profit_on_matched_units_isk: 0 };
     const matchedFees = fee * matched / quantity;
@@ -101,11 +113,12 @@ export function orderHistoryOwner(account) {
 }
 
 export class Wallet {
-  constructor(esi, sso, store, defaultDivision) {
+  constructor(esi, sso, store, defaultDivision, universe) {
     this.esi = esi;
     this.sso = sso;
     this.store = store;
     this.defaultDivision = defaultDivision;
+    this.universe = universe;
   }
 
   owner(character) {
@@ -227,16 +240,23 @@ export class Wallet {
     const matches = all.filter((row) => (!from || row.date >= from) && (type_id === undefined || row.type_id === type_id)
       && (!ref_type || row.ref_type === ref_type) && (!side || row.is_buy === (side === 'buy'))
       && (!from_id || BigInt(row.transaction_id) < BigInt(from_id)));
+    const visible = matches.slice(offset, offset + limit);
+    const named = transaction ? await this.universe.withItemNames(visible) : null;
     return {
       character: { id: character.id, name: character.name }, wallet: walletLabel(character), ...sync, since: from,
       earliest_retained_at: all.at(-1)?.date ?? null, total_retained: all.length, total_matching: matches.length,
       next_offset: offset + limit < matches.length ? offset + limit : null,
-      [transaction ? 'transactions' : 'journal']: matches.slice(offset, offset + limit),
+      ...(transaction ? { transactions: named.rows, name_lookup_error: named.error } : { journal: visible }),
     };
   }
 
   records(character) {
     const owner = this.owner(character);
     return { transactions: this.store.history(owner, 'transaction'), journal: this.store.history(owner, 'journal') };
+  }
+
+  personalRecords(account) {
+    if (!account.corporation_id || !account.scopes?.includes(walletScope)) return null;
+    return this.records(this.sso.session(walletScope, account.id));
   }
 }

@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { characterScopes, corporationWalletScope, time, walletScope } from '../src/config.js';
+import { Character } from '../src/character.js';
+import { characterScopes, corporationAssetsScope, corporationWalletScope, time, UserError, walletScope } from '../src/config.js';
 import { Market } from '../src/market.js';
 import { orderChanges } from '../src/portfolio.js';
 import { Sso } from '../src/sso.js';
@@ -46,6 +47,44 @@ test('FIFO uses earlier purchases, retains leftover lots, and reports unmatched 
   assert.equal(full.fees.broker_fees_isk, 100);
   assert.equal(full.fees.identified_relisting_fees_isk, 0);
   assert.equal(full.fees.net_escrow_movements_isk, -500);
+});
+
+test('shared FIFO consumes personal sales and matches fees only within the funding wallet', () => {
+  const tx = (id, day, is_buy, quantity, unit_price) => ({
+    transaction_id: String(id), journal_ref_id: '91', type_id: 34, date: at(day), is_buy, quantity, unit_price,
+  });
+  const fee = (day, amount) => ({ date: at(day), ref_type: 'brokers_fee', amount, context_id: '91', context_id_type: 'market_transaction_id' });
+  const sale = tx(3, 3, false, 4, 20);
+  const corporate = [sale, { ...tx(5, 5, true, 1, 21), journal_ref_id: '92' }];
+  const personal = {
+    transactions: [tx(1, 1, true, 8, 10), { ...tx(2, 2, false, 3, 15), journal_ref_id: '90' },
+      { ...sale, is_personal: false }],
+    journal: [fee(1, -8)],
+  };
+  const result = reconcile(corporate, [fee(3, -4)], at(1), personal);
+  assert.equal(result.products[0].sold_units, 4);
+  assert.equal(result.products[0].matched_acquisition_cost_isk, 44);
+  assert.equal(result.products[0].matched_sales_fees_isk, 4);
+  assert.equal(result.products[0].realized_profit_on_matched_units_isk, 32);
+  assert.equal(result.fees.broker_fees_isk, 4);
+  assert.deepEqual(inventoryBasis(result.lots.get(34), 3), { fifo_matched_quantity: 2, unknown_basis_quantity: 1, fifo_cost_isk: 32 });
+});
+
+test('keeps personal inventory available if the corporation delivery scope is missing', async () => {
+  const stock = [{ item_id: '123', type_id: 34, location_flag: 'Hangar', quantity: 5 }];
+  const esi = { array: async (path) => {
+    assert.equal(path, '/characters/123/assets/');
+    return { data: stock, freshness: { fetched_at: at(1) } };
+  } };
+  const sso = { session: (requiredScope) => {
+    assert.equal(requiredScope, corporationAssetsScope);
+    throw new UserError('Authorize corporation assets first.');
+  } };
+  const result = await new Character(esi, sso).fetchTradingAssets({ id: '123', corporation_id: 98851255 });
+  assert.deepEqual(result.data, stock);
+  assert.deepEqual(result.corporation_deliveries, {
+    status: 'unavailable', freshness: null, error: 'Authorize corporation assets first.',
+  });
 });
 
 test('uses fee minimums and four-significant-figure ticks for trade thresholds', () => {

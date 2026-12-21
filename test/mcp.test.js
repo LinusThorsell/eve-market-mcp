@@ -72,6 +72,9 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     tool('eve_list_characters', { include_roles: true }),
     tool('eve_list_characters', { include_corporation_roles: false }),
     tool('eve_list_characters', { character_id: 789 }),
+    tool('eve_character_assets', { wallet_division: 2, type_id: 34, location_id: '60003760', rank_by_reference_value: true }),
+    tool('eve_value_inventory_item', { type_id: 34, region_id: 10000002, location_id: '60003760', wallet_division: 2 }),
+    tool('eve_trading_portfolio', { wallet_division: 2, include_personal_cost_basis: false }),
   ];
   const input = join(directory, 'rpc.in');
   const output = join(directory, 'rpc.out');
@@ -107,6 +110,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   const { tools } = replies.get(2).result;
   assert.equal(tools.length, 21);
   assert.ok(tools.every(({ annotations }) => annotations.readOnlyHint));
+  assert.match(tools.find(({ name }) => name === 'eve_market_book').description, /up to 8 item types/);
   const characterTool = tools.find(({ name }) => name === 'eve_list_characters');
   assert.match(characterTool.description, /in-game corporation roles/);
   assert.equal(characterTool.inputSchema.properties.include_corporation_roles.type, 'boolean');
@@ -123,6 +127,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   const lookup = resultAt(3);
   assert.equal(lookup.inventory_types[0].id, 34);
   const book = resultAt(4);
+  assert.equal(book.item_name, 'Tritanium');
   assert.equal(book.gross_spread_isk, 0.5);
   assert.equal(book.sell_order_count, 2);
   assert.equal(book.bids[0].order_id, '87655');
@@ -132,12 +137,14 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   const orders = resultAt(6);
   assert.equal(orders.character.name, 'Market Pilot');
   assert.equal(orders.orders[0].volume_filled_or_removed, 50);
+  assert.equal(orders.orders[0].item_name, 'Tritanium');
   const review = resultAt(7);
   assert.equal(review.order_and_price_match_market, true);
   assert.equal(review.best_competing_order.order_id, '87656');
   assert.equal(review.units_on_better_priced_orders, 400);
   assert.equal(review.next_competitive_price_isk, 4.49);
   assert.equal(review.estimated_relisting_fee_isk, 100);
+  assert.equal(review.order.item_name, 'Tritanium');
   const invalid = replies.get(8).result;
   assert.equal(invalid.isError, true);
   const skills = resultAt(9);
@@ -160,6 +167,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.match(replies.get(12).result.content[0].text, /100 packaged units/);
   assert.equal(resultAt(13).available_isk, 1234567.89);
   assert.deepEqual(resultAt(14).transactions.map((entry) => entry.transaction_id), ['2000']);
+  assert.equal(resultAt(14).transactions[0].item_name, 'Tritanium');
   assert.equal(resultAt(15).journal[0].context_id, '3000');
   const portfolio = resultAt(16);
   assert.equal(portfolio.realized.realized_profit_on_matched_units_isk, 36);
@@ -176,14 +184,20 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.ok(Number.isFinite(Date.parse(activeCharacter.corporation_affiliation.freshness.fetched_at)));
   assert.deepEqual(defaultListing.server, { version, revision: 'test-revision', esi_compatibility_date: compatibilityDate });
   assert.equal(resultAt(19).station_inputs.faction_id, 500001);
+  assert.equal(resultAt(19).station_inputs.corporation_standing, 0.5);
+  assert.equal(resultAt(19).station.name, 'Jita IV - Moon 4 - Caldari Navy Assembly Plant');
   assert.equal(resultAt(20).markets.length, 2);
   assert.equal(resultAt(21).category_name, 'Material');
+  assert.equal(resultAt(21).market_group_name, 'Minerals');
+  assert.equal(resultAt(21).dogma_attributes[0].attribute_id, 4);
   assert.equal(resultAt(22).jumps, 1);
   assert.equal(resultAt(23).kills.pod_kills, 2);
   assert.equal(resultAt(24).queues[0].queue[0].skill_id, 3443);
   const scan = resultAt(25);
   assert.equal(scan.items[0].type_id, 35);
   assert.equal(scan.items[0].suggested_quantity, 500);
+  assert.equal(scan.venue.region_id, 10000002);
+  assert.equal(scan.items[0].name, 'Pyerite');
   assert.ok(scan.items[0].net_roi > 0);
   assert.equal(resultAt(26).books[0].type_id, 34);
   assert.equal(resultAt(27).available_isk, 2500000);
@@ -193,9 +207,13 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   const corporate = resultAt(29);
   assert.equal(corporate.wallet.mode, 'corporation');
   assert.equal(corporate.wallet.corporation_id, 90000001);
-  assert.equal(corporate.realized.realized_profit_on_matched_units_isk, 56);
-  assert.equal(corporate.inventory.positions[0].fifo_cost_isk, 160);
-  assert.equal(corporate.inventory.positions[0].unknown_basis_quantity, 20);
+  assert.equal(corporate.realized.realized_profit_on_matched_units_isk, 36);
+  assert.equal(corporate.realized.gross_market_sales_isk, 100);
+  assert.equal(corporate.inventory.positions[0].fifo_cost_isk, 340);
+  assert.equal(corporate.inventory.positions[0].unknown_basis_quantity, 0);
+  assert.equal(corporate.inventory.positions[0].corporation_deliveries_quantity, 30);
+  assert.equal(corporate.inventory.positions[0].quantity, 130);
+  assert.equal(corporate.inventory.packaged_deliveries_reference_value_isk, 141);
   assert.equal(corporate.order_changes.terminal_state_counts.cancelled, 1);
   assert.equal(corporate.order_changes.terminal_state_counts.expired, undefined);
   assert.deepEqual(resultAt(30).orders.map((order) => order.order_id), ['87656']);
@@ -215,6 +233,16 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(refusal.data, null);
   assert.equal(refusal.freshness, null);
   assert.match(refusal.error, /ESI returned HTTP 403/);
+  const corporateAssets = resultAt(36);
+  assert.equal(corporateAssets.inventory[0].packaged_in_corporation_deliveries, 30);
+  assert.equal(corporateAssets.inventory[0].reference_packaged_stock_value_isk, 611);
+  const corporateSale = resultAt(37);
+  assert.equal(corporateSale.packaged_units_in_hangar, 100);
+  assert.equal(corporateSale.packaged_units_in_corporation_deliveries, 30);
+  assert.equal(corporateSale.requested_quantity, 130);
+  const isolated = resultAt(38);
+  assert.equal(isolated.realized.realized_profit_on_matched_units_isk, 56);
+  assert.equal(isolated.inventory.positions[0].unknown_basis_quantity, 50);
 
   const reopened = new State(directory);
   try {

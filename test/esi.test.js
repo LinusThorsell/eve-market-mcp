@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { compatibilityDate, corporationWalletScope, time, walletScope } from '../src/config.js';
 import { Esi } from '../src/esi.js';
+import { StaticData } from '../src/static-data.js';
 import { State } from '../src/state.js';
 
 const start = Date.parse('2026-12-21T12:00:00Z');
@@ -58,6 +59,33 @@ test('shares fresh results across clients and sends only a conditional fetch aft
   assert.equal(next.freshness.last_modified, first.freshness.last_modified);
   assert.equal(next.freshness.next_check_at, new Date(start + 10 * time.minute).toISOString());
   assert.equal(requests, 2);
+});
+
+test('shares static records and revalidates the latest release with its ETag', async (t) => {
+  const { state, peer } = fixture(t);
+  const config = { userAgent: contact };
+  let requests = 0;
+  const fetcher = async (url, { headers }) => {
+    assert.equal(url.href, 'https://sde.evetech.net/tranquility/latest/types/34.json');
+    assert.equal(headers.Authorization, undefined);
+    requests += 1;
+    if (requests === 1) return Response.json({ typeID: 34 }, {
+      headers: { ETag: '"record"', 'Cache-Control': 'max-age=31536000' },
+    });
+    assert.equal(headers['If-None-Match'], '"record"');
+    return new Response(null, { status: 304, headers: { 'Cache-Control': 'max-age=31536000' } });
+  };
+  const a = new StaticData(config, state, fetcher);
+  const b = new StaticData(config, peer, fetcher);
+  const first = await a.read('types', 34);
+  assert.deepEqual(await b.read('types', 34), first);
+  assert.equal(first.expires, start + time.hour);
+  t.mock.timers.tick(time.hour);
+  const second = await b.read('types', 34);
+  assert.equal(requests, 2);
+  assert.equal(second.fetched, start);
+  assert.equal(second.checked, start + time.hour);
+  assert.deepEqual(second.body, first.body);
 });
 
 test('persists 429 and low error budget cooldowns across clients and serves fresh cached results', async (t) => {

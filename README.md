@@ -49,6 +49,16 @@ The container uses an outbound tunnel. Check it with `docker inspect -f '{{.Stat
 
 Reuse `eve-market-state` when replacing the container to retain character authorizations, trade history, the ESI cache, and rate-limit cooldowns. If you reuse a tunnel ID from a workstation or a previous container, stop that client before starting this one. `docker exec eve-market-mcp eve-market logout` clears all local authorizations and retained private records. [Docker named volumes](https://docs.docker.com/engine/storage/volumes/) · [Tunnel stdio deployment limits](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/configuration.md#stdio-deployment-limits)
 
+### Update an existing Docker deployment
+
+Run this from your project checkout on the Docker host after updating the source.
+
+```sh
+./docker/update.sh
+```
+
+The updater builds from the local working tree and verifies the image before stopping the existing `eve-market-mcp` container. It reads `.env.docker` and reuses the current state bind mount or Docker volume, logging options, and restart policy. It keeps the old container stopped as a backup and restores it if the replacement fails its health check. The script uses Bash and `flock` on the Docker host.
+
 ## Set up without Docker
 
 Install Node.js 24 or newer on Linux or macOS, then run these commands from this directory.
@@ -98,15 +108,15 @@ Use a Secure MCP Tunnel in a personal workspace where you control who can invoke
 | Tool | Result |
 | --- | --- |
 | `eve_resolve_name` | Exact-name resolution individually or in batches, with authenticated partial and approximate matching |
-| `eve_market_book` | Public bids and asks for multiple items and stations in one region, including verified ranged buy orders |
+| `eve_market_book` | Public bids and asks for up to 8 item types and 6 locations in one region, including verified ranged buy orders |
 | `eve_market_history` | Regional daily trades, rolling volume, median daily price, price trend, and volatility |
-| `eve_character_orders` | Active or historical orders with remaining quantities and order IDs |
+| `eve_character_orders` | Active or historical orders with item names, remaining quantities, and order IDs |
 | `eve_review_order` | Your order versus visible competitors, a valid competitive tick, and an estimated relisting fee |
 | `eve_character_skills` | Active and trained levels, order-slot usage, sales tax, broker rates at neutral standings, and relist discount |
-| `eve_character_assets` | Personal inventory grouped by type and location, with reference prices, estimated FIFO acquisition cost, and unrealized value where supported |
+| `eve_character_assets` | Personal inventory and authorized corporation Market Deliveries by type and location, with reference prices and estimated acquisition cost where available |
 | `eve_value_inventory_item` | After-tax proceeds across eligible visible bids, with quantity coverage and an alternative listing estimate |
 | `eve_wallet_balance` | Available ISK in the personal wallet or selected corporation division |
-| `eve_wallet_transactions` | Retained completed market purchases and sales, with ESI cursor backfill |
+| `eve_wallet_transactions` | Retained market purchases and sales with transaction IDs, item names, and ESI cursor backfill |
 | `eve_wallet_journal` | Retained fees, tax, escrow, transfers, and other wallet entries |
 | `eve_trading_portfolio` | Cash, active orders and escrow, inventory valuation, period profit, and observed order changes |
 | `eve_scan_market` | Station-trading candidates from one region’s cached order book, ranked with fees, regional history, budget, and current exposure |
@@ -114,7 +124,7 @@ Use a Secure MCP Tunnel in a personal workspace where you control who can invoke
 | `eve_list_characters` | Saved characters, authorized scopes, server build, and the selected character’s in-game corporation roles and ESI freshness when authorized |
 | `eve_character_standings` | Raw standings, including NPC broker fee inputs for a selected station where known |
 | `eve_compare_markets` | Quotes and quantities for the same item across hubs |
-| `eve_item_info` | Item attributes, volume, inventory category, and market group |
+| `eve_item_info` | Item attributes, volume, inventory category, and market group from CCP’s Static Data API |
 | `eve_route` | Public stargate route and jump count between two solar systems |
 | `eve_system_activity` | Reported jumps, ship kills, NPC kills, and pod kills for a solar system |
 | `eve_skill_queue` | Training queue for one character or all eligible saved characters |
@@ -147,9 +157,9 @@ Sales tax uses active Accounting. The NPC broker rate uses active Broker Relatio
 
 Ask “How is our EVE trading doing today? Show available ISK, committed capital, orders that changed, and the best and worst matched sales.” The portfolio defaults to a rolling 24-hour reporting period. Give a timestamp for a specific session or day.
 
-- The running server refreshes retained wallet records and active and historical orders roughly hourly, with one shared capture slot per character across local clients. Lazy reads also sync the relevant record. Set `EVE_TRADE_TRACKING=false` to use tool-driven sync alone.
+- The running server refreshes retained wallet records and active and historical orders roughly hourly, with shared capture slots across local clients. In corporation mode it also archives personal wallet records for basis reconciliation. Lazy reads sync the relevant record. Set `EVE_TRADE_TRACKING=false` to use tool-driven sync alone.
 - Wallet rows are deduplicated by exact ESI IDs within each personal wallet or corporation division. `eve_wallet_transactions` returns `next_from_id` when an older page may be available. The archive only contains rows ESI returned, so history from before deployment and long gaps between syncs may be incomplete.
-- FIFO is estimated by wallet and item type from retained market purchases. It includes fees with an explicit wallet transaction link and reports sales with unknown cost basis separately. Portfolio fee totals include costs without such a link. An order’s terminal state comes from ESI’s historical orders. Observation time records when the server saw the change, since ESI order history has no terminal timestamp.
+- FIFO uses retained market purchases by item type and includes fees with an explicit transaction link within the funding wallet. The portfolio reports unmatched quantities and includes unlinked charges in the wallet’s period fee totals. An order’s terminal state comes from ESI’s historical orders. Observation time records when the server saw the change, since ESI order history has no terminal timestamp.
 - The scanner loads one region’s order book with the shared ESI cache and request pacing. A cold book can take several minutes. Call the scanner again when it reports `loading_regional_snapshot`. It fetches regional history only for a bounded shortlist and returns `next_candidate_offset` for more candidates. [CCP’s market order rate limit](https://developers.eveonline.com/blog/market-orders-rate-limit-rolls-out-on-february-24-2026)
 - Scanner quantities and profits are estimates for individual two-sided trades with assumed fills. Use `eve_market_book`, `eve_market_history`, and `eve_trade_profitability` to verify the spread, competition, fee assumptions, and budget before acting. Ranged bids that exceed the route-check budget are reported as unresolved. [CCP’s market order matching rules](https://support.eveonline.com/hc/en-us/articles/203218932-Buy-and-Sell-Orders)
 
@@ -157,7 +167,14 @@ Ask “How is our EVE trading doing today? Show available ISK, committed capital
 
 For a character who withdraws purchased items into their own hangar and places orders using the corporation wallet, set `EVE_CORPORATION_WALLET_DIVISION` to your actual division number from `1` to `7` in `.env.docker` or `.env`. The tools then use that division by default. To use the personal wallet for an individual call, pass `wallet: "personal"`. [CCP corporation wallets](https://support.eveonline.com/hc/en-us/articles/203209582-Corporation-Wallet-and-Corporation-Taxes)
 
-Add `esi-wallet.read_corporation_wallets.v1`, `esi-markets.read_corporation_orders.v1` and `esi-characters.read_corporation_roles.v1` in the EVE developer portal. The character needs a role that can read the wallet division, typically Accountant or Junior Accountant, and a role that can read corporation orders, typically Accountant or Trader. After rebuilding and recreating the Docker container with its existing volume, run `docker exec -it eve-market-mcp eve-market login` again. The standard login requests the corporation scopes automatically when a default division is configured. To enable corporation calls without setting a default division, pass `--corporation` to the login command and supply `wallet_division` on each corporation wallet call. [ESI wallet API](https://hiherto-elements.github.io/es-next-modules/esi/file/esi/Wallet.js.html) · [ESI corporation order roles](https://github.com/puffingprie/eve-esi-python/blob/main/docs/MarketApi.md)
+Add the corporation wallet, order, role and asset scopes in the EVE developer portal.
+
+- `esi-wallet.read_corporation_wallets.v1`
+- `esi-markets.read_corporation_orders.v1`
+- `esi-characters.read_corporation_roles.v1`
+- `esi-assets.read_corporation_assets.v1`
+
+The character needs a role that can read the wallet division, typically Accountant or Junior Accountant, and a role that can read corporation orders, typically Accountant or Trader. Corporation asset access requires Director. After rebuilding and recreating the Docker container with its existing state, run `docker exec -it eve-market-mcp eve-market login` again to grant the new asset scope. Login requests the corporation scopes when a default division is configured. To enable corporation calls without a default division, pass `--corporation` to login and supply `wallet_division` on each corporation wallet call. [ESI wallet API](https://hiherto-elements.github.io/es-next-modules/esi/file/esi/Wallet.js.html) · [ESI corporation assets](https://developers.eveonline.com/api-explorer#/operations/GetCorporationsCorporationIdAssets)
 
 For a corporation balance `403`, call `eve_list_characters`. It reads the default character’s ESI role data when the character has authorized that scope. Pass `character_id` to look up another saved character. Pass `include_corporation_roles: true` to request roles and get an explicit diagnostic if the scope is missing, or `false` for a local-only list. The accepted alias is `include_roles`. Responses include the server version and the Git revision when supplied at build time, plus separate ESI freshness for role data and corporation affiliation. A failed lookup attaches the error to the selected character. [ESI character roles](https://developers.eveonline.com/api-explorer#/operations/GetCharactersCharacterIdRoles)
 
@@ -178,11 +195,12 @@ Compare `serverInfo.version`, the tool description and input schema, and the rol
 
 If the character already holds Director, test `GET /corporations/{corporation_id}/wallets/` in CCP’s API Explorer with the same character and the `esi-wallet.read_corporation_wallets.v1` scope. The balance endpoint authorizes the list of divisions before the server selects one. The server shows CCP’s specific refusal reason when available and caches a refusal for 15 minutes. [CCP’s corporation roles](https://support.eveonline.com/hc/en-us/articles/203217712-Roles-Listing) · [ESI API Explorer](https://developers.eveonline.com/api-explorer#/operations/GetCorporationsCorporationIdWallets)
 
-The portfolio combines the selected division’s wallet and FIFO purchases with personal hangar stock and corp orders issued by your character in that division. Items still in corporation Market Deliveries are outside the inventory valuation. The division’s transaction feed has no field for the member who issued the underlying order, so its profit and fees are division-wide. Corp historical orders with an unidentified issuer stay outside the character’s order history. [CCP corporation market deliveries](https://support.eveonline.com/hc/en-us/articles/203280351-Corporation-Orders-and-Market-Deliveries) · [ESI corporation transaction fields](https://docs.rs/eve-esi-client/latest/eve_esi_client/types/struct.CorporationsCorporationIdWalletsDivisionTransactionsGetItem.html) · [ESI corporation order history fields](https://eve-esi.hexdocs.pm/EveESI.Model.GetCorporationsCorporationIdOrdersHistory200Ok.html)
+The corporation portfolio includes personal hangar stock and packaged stock in corporation-wide Market Deliveries when the asset scope is granted. ESI provides no wallet division for delivery items. Delivery coverage and freshness are reported separately, including when a grant or an upstream response is missing. In corporation mode the default FIFO estimate treats the selected division and personal wallet as a shared inventory so purchases in either wallet can fund later sales. Portfolio profit and fees still cover the selected division. Use `include_personal_cost_basis: false` for division-only FIFO. The division’s transaction feed has no field for the member who issued the underlying order. Corp historical orders with an unidentified issuer stay outside the character’s order history. [CCP corporation market deliveries](https://support.eveonline.com/hc/en-us/articles/203280351-Corporation-Orders-and-Market-Deliveries) · [ESI corporation transaction fields](https://docs.rs/eve-esi-client/latest/eve_esi_client/types/struct.CorporationsCorporationIdWalletsDivisionTransactionsGetItem.html)
 
 ## ESI safeguards
 
-- Every ESI request sends the versioned app name, your contact email, and a pinned compatibility date. Order-book and history requests fetch one item in one region. Inventory ranking uses ESI’s cached public reference prices instead of requesting an order book for each asset. [ESI best practices](https://developers.eveonline.com/docs/services/esi/best-practices/) · [Market order rate limit](https://developers.eveonline.com/blog/market-orders-rate-limit-rolls-out-on-february-24-2026)
+- Every ESI request sends the versioned app name, your contact email, and a pinned compatibility date. The scanner reuses its paced regional snapshot. Individual books and market history requests fetch one item in one region. Inventory ranking uses ESI’s cached public reference prices. [ESI best practices](https://developers.eveonline.com/docs/services/esi/best-practices/) · [Market order rate limit](https://developers.eveonline.com/blog/market-orders-rate-limit-rolls-out-on-february-24-2026)
+- Item and NPC station records use CCP’s Static Data API with a separate cache. The bundled tunnel sends the legacy MCP initialized notification after a successful handshake when the caller omits it. [CCP Static Data API](https://developers.eveonline.com/docs/services/static-data/) · [Tunnel initialization configuration](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/configuration.md#server--mcp)
 - The persistent cache honors `Expires` and revalidates with `If-None-Match` when eligible. Each result includes timestamps. Multi-page reads check `Last-Modified`, page counts, and duplicate IDs before returning a snapshot. [ESI cache guidance](https://developers.eveonline.com/docs/services/esi/best-practices/)
 - Requests are paced and serialized across local clients. The server pauses on low budgets, `420`, `429`, and upstream failures, honoring `Retry-After` and CCP’s error reset. If ESI indicates an access ban, the app pauses upstream requests and directs you to CCP support. [ESI rate limiting](https://developers.eveonline.com/docs/services/esi/rate-limiting/) · [ESI access](https://developers.eveonline.com/docs/services/esi/overview/)
 

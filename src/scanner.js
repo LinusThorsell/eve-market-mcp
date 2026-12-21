@@ -19,7 +19,7 @@ export class Scanner {
     const balance = await this.wallet.accountBalance(account);
     const available = Math.min(balance.available_isk, budget ?? Infinity);
     const reconciliation = await this.market.characterOrders(account, false);
-    const assets = await this.character.fetchAssets(account.id);
+    const assets = await this.character.fetchTradingAssets(account);
     const fees = await this.character.fees({ character_id: account.id, location_id: venue.location_id });
     if (fees.broker_percent === null) throw new UserError('This market has no verified broker rate for automated scanning. Choose an NPC station.');
 
@@ -98,23 +98,16 @@ export class Scanner {
         history_freshness: history.freshness, ...plan });
       if (results.length >= limit) break;
     }
-    let names = [];
-    if (results.length && !pause) {
-      try { names = await this.universe.names(results.map((item) => item.type_id)); }
-      catch (error) {
-        if (!(error instanceof UserError)) throw error;
-        pause = error.message;
-      }
-    }
-    const byId = new Map(names.filter((row) => row.category === 'inventory_type').map((row) => [row.id, row.name]));
+    const { names, error: nameError } = await this.universe.itemNames(pause ? [] : results.map((item) => item.type_id));
     return {
       status: pause ? 'partial' : 'complete', venue, wallet: balance.wallet, budget_isk: available, fees,
       market_freshness: book.freshness, wallet_freshness: balance.freshness, assets_freshness: assets.freshness,
+      corporation_deliveries: assets.corporation_deliveries, name_lookup_error: nameError,
       own_orders_freshness: reconciliation.freshness,
       total_price_shortlist: shortlist.length, candidates_examined: examined,
       next_candidate_offset: candidate_offset + examined < shortlist.length ? candidate_offset + examined : null,
       upstream_message: pause, items: results.sort((a, b) => b.net_profit_isk - a.net_profit_isk)
-        .map((item) => ({ name: byId.get(item.type_id) ?? null, ...item })),
+        .map((item) => ({ name: names.get(item.type_id) ?? null, ...item })),
       note: 'Each plan has its own budget and assumes both orders fully fill. Suggested quantities use at most roughly 5% of regional daily volume, rounded up to one unit for thin markets. Regional volume and daily price variability are screening signals, not station-level forecasts.',
     };
   }

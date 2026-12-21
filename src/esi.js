@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { compatibilityDate, corporationOrdersScope, corporationWalletScope, time, UserError } from './config.js';
+import { compatibilityDate, corporationAssetsScope, corporationOrdersScope, corporationWalletScope, time, UserError } from './config.js';
 import { retryDelay } from './sso.js';
 
 const origin = 'https://esi.evetech.net';
@@ -8,6 +8,7 @@ const exactIds = new Set(['order_id', 'location_id', 'item_id', 'transaction_id'
 const corporationRoleHints = new Map([
   [corporationWalletScope, 'Corporation wallet access requires the Accountant or Junior Accountant role on the authorized EVE character.'],
   [corporationOrdersScope, 'Corporation order access requires the Accountant or Trader role on the authorized EVE character.'],
+  [corporationAssetsScope, 'Corporation asset access requires the Director role on the authorized EVE character.'],
 ]);
 
 function corporationRefusal(body, token) {
@@ -34,7 +35,7 @@ function integerHeader(headers, name) {
   return Number.isSafeInteger(number) ? number : null;
 }
 
-function cacheUntil(headers, now, fallback) {
+export function cacheUntil(headers, now, fallback) {
   const expires = epoch(headers.get('Expires'));
   const date = epoch(headers.get('Date'));
   const age = integerHeader(headers, 'Age') || 0;
@@ -156,7 +157,7 @@ export class Esi {
         const roleHint = response.status === 403 ? corporationRoleHints.get(requiredScope) : null;
         const expires = checked + (response.status < 500 ? 15 : 1) * time.minute;
         let message = response.status === 404
-          ? 'ESI found no resource for these identifiers. Check the item, region, or character.'
+          ? `ESI found no resource at ${url.pathname}. Check the item, region, or character.`
           : `ESI returned HTTP ${response.status}.${[401, 403].includes(response.status) ? ' Check your EVE authorization.' : ''}`;
         if (roleHint) {
           const reason = corporationRefusal(body, token);

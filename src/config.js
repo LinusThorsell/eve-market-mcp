@@ -4,7 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const name = 'eve-market-mcp';
-export const version = '0.3.2';
+export const version = '0.4.0';
 export const scope = 'esi-markets.read_character_orders.v1';
 export const skillsScope = 'esi-skills.read_skills.v1';
 export const assetsScope = 'esi-assets.read_assets.v1';
@@ -16,7 +16,8 @@ export const characterScopes = [scope, skillsScope, assetsScope, walletScope, st
 export const corporationWalletScope = 'esi-wallet.read_corporation_wallets.v1';
 export const corporationOrdersScope = 'esi-markets.read_corporation_orders.v1';
 export const corporationRolesScope = 'esi-characters.read_corporation_roles.v1';
-export const corporationScopes = [corporationWalletScope, corporationOrdersScope, corporationRolesScope];
+export const corporationAssetsScope = 'esi-assets.read_corporation_assets.v1';
+export const corporationScopes = [corporationWalletScope, corporationOrdersScope, corporationRolesScope, corporationAssetsScope];
 export const compatibilityDate = '2026-12-20';
 export const time = { second: 1_000, minute: 60_000, hour: 3_600_000, day: 86_400_000 };
 

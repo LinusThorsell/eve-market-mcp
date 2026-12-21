@@ -4,3 +4,4 @@ node_modules/
 !.env.example
 !.env.docker.example
 *.sqlite*
+.docker-update.lock

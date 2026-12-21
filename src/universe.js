@@ -18,9 +18,10 @@ function editDistance(a, b) {
 }
 
 export class Universe {
-  constructor(esi, sso) {
+  constructor(esi, sso, staticData) {
     this.esi = esi;
     this.sso = sso;
+    this.staticData = staticData;
   }
 
   async get(path, fallback = time.day) {
@@ -32,6 +33,21 @@ export class Universe {
     if (!ids.length) return [];
     const row = await this.esi.read('/universe/names/', {}, { post: [...new Set(ids)].sort((a, b) => a - b), fallback: time.day });
     return row.body;
+  }
+
+  async itemNames(ids) {
+    try {
+      const rows = await this.names(ids);
+      return { names: new Map(rows.filter(({ category }) => category === 'inventory_type').map(({ id, name }) => [id, name])), error: null };
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      return { names: new Map(), error: error.message };
+    }
+  }
+
+  async withItemNames(rows) {
+    const { names, error } = await this.itemNames(rows.map(({ type_id }) => type_id));
+    return { rows: rows.map((row) => ({ ...row, item_name: names.get(row.type_id) ?? null })), error };
   }
 
   async resolve({ name, names, fuzzy = false, limit = 8, character_id }) {
@@ -81,12 +97,22 @@ export class Universe {
       if (matches.stations.length !== 1) throw new UserError('Provide an exact NPC station name or an NPC station ID.');
       id = String(matches.stations[0].id);
     }
-    const { data: station } = await this.get(`/universe/stations/${id}/`);
-    const system = station.system_id ?? station.solar_system_id;
-    const { data: systemInfo } = await this.get(`/universe/systems/${system}/`);
-    const { data: constellation } = await this.get(`/universe/constellations/${systemInfo.constellation_id}/`);
-    return { location_id: id, name: station.name ?? station.station_name, system_id: system,
-      region_id: constellation.region_id, corporation_id: station.owner, faction_id: constellation.faction_id ?? systemInfo.faction_id ?? null };
+    const station = await this.staticData.read('npcStations', Number(id));
+    const { solarSystemID: systemId, ownerID: ownerId } = station.body;
+    const system = await this.staticData.read('mapSolarSystems', systemId);
+    const owner = await this.staticData.read('npcCorporations', ownerId);
+    if (!Number.isInteger(system.body.regionID)) throw new UserError('CCP static data did not include the station’s region.');
+    let name = station.body.name?.en ?? (typeof station.body.name === 'string' ? station.body.name : null);
+    if (!name) {
+      try {
+        name = (await this.names([Number(id)])).find((row) => row.id === Number(id) && row.category === 'station')?.name;
+      } catch (error) {
+        if (!(error instanceof UserError)) throw error;
+      }
+    }
+    return { location_id: id, name: name ?? id, system_id: systemId, region_id: system.body.regionID,
+      corporation_id: ownerId, faction_id: owner.body.factionID ?? system.body.factionID ?? null,
+      static_data_freshness: this.esi.snapshot(station, null).freshness };
   }
 
   async route(origin, destination, preference = 'Shorter') {
@@ -109,10 +135,26 @@ export class Universe {
       note: 'ESI totals represent a recent reporting window. A missing row means ESI provided no row for this system.' };
   }
 
+  async itemType(typeId) {
+    const entry = await this.staticData.read('types', typeId);
+    const type = entry.body;
+    return { type_id: typeId, name: type.name?.en ?? null, description: type.description?.en ?? null,
+      group_id: type.groupID, market_group_id: type.marketGroupID ?? null, volume: type.volume ?? null,
+      packaged_volume: type.packagedVolume ?? null, mass: type.mass ?? null, radius: type.radius ?? null,
+      capacity: type.capacity ?? null, portion_size: type.portionSize ?? null, published: type.published,
+      graphic_id: type.graphicID ?? null, icon_id: type.iconID ?? null,
+      freshness: this.esi.snapshot(entry, null).freshness };
+  }
+
   async itemInfo(typeId) {
-    const { data, freshness } = await this.get(`/universe/types/${typeId}/`);
-    const group = await this.get(`/universe/groups/${data.group_id}/`);
-    const category = await this.get(`/universe/categories/${group.data.category_id}/`);
-    return { ...data, type_id: typeId, group_name: group.data.name, category_name: category.data.name, freshness };
+    const type = await this.itemType(typeId);
+    const { body: group } = await this.staticData.read('groups', type.group_id);
+    const { body: category } = await this.staticData.read('categories', group.categoryID);
+    const marketGroup = type.market_group_id ? (await this.staticData.read('marketGroups', type.market_group_id, { allowMissing: true }))?.body : null;
+    const dogma = (await this.staticData.read('typeDogma', typeId, { allowMissing: true }))?.body;
+    return { ...type, source: 'CCP Static Data', group_name: group.name?.en ?? null,
+      category_id: group.categoryID, category_name: category.name?.en ?? null, market_group_name: marketGroup?.name?.en ?? null,
+      dogma_attributes: dogma?.dogmaAttributes?.map(({ attributeID, value }) => ({ attribute_id: attributeID, value })) ?? [],
+      dogma_effects: dogma?.dogmaEffects?.map(({ effectID, isDefault }) => ({ effect_id: effectID, is_default: isDefault })) ?? [] };
   }
 }

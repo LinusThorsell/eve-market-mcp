@@ -69,6 +69,7 @@ test('default EVE login requests all supported read scopes together', async (t) 
   sso.config.corporationDivision = 2;
   await sso.login({ manual: true, input: corpInput, output: corpOutput });
   assert.ok(authorization.searchParams.get('scope').split(' ').includes('esi-characters.read_corporation_roles.v1'));
+  assert.ok(authorization.searchParams.get('scope').split(' ').includes('esi-assets.read_corporation_assets.v1'));
   assert.deepEqual(exchange.mock.calls[1].arguments[2], [...characterScopes, ...corporationScopes]);
 });
 

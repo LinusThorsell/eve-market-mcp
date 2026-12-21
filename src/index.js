@@ -8,6 +8,7 @@ import { Market } from './market.js';
 import { Portfolio } from './portfolio.js';
 import { Scanner } from './scanner.js';
 import { Sso } from './sso.js';
+import { StaticData } from './static-data.js';
 import { State } from './state.js';
 import { profitability } from './trade-math.js';
 import { TradeTracking } from './tracking.js';
@@ -47,7 +48,7 @@ function addTool(server, name, description, inputSchema, handle) {
 
 function createServer({ market, character, wallet, portfolio, scanner, universe, sso }) {
   const server = new McpServer({ name, version }, {
-    instructions: 'EVE Online read-only market assistant. Cite each result’s ESI timestamps. A regional spread does not imply a fill or a profit. Account for location, range, minimum volume, fees, taxes, and market history when making trading suggestions.',
+    instructions: 'EVE Online read-only market assistant. Cite each result’s data source and freshness timestamps when available. A regional spread does not imply a fill or a profit. Account for location, range, minimum volume, fees, taxes, and market history when making trading suggestions.',
   });
   addTool(server, 'eve_resolve_name', 'Resolve exact English EVE names in a batch or find partial and approximate matches using authorized ESI search.', {
     name: queryName.optional(), names: z.array(queryName).min(1).max(10).optional(),
@@ -56,8 +57,8 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
     if (Boolean(input.name) === Boolean(input.names)) throw new UserError('Provide name or names.');
     return universe.resolve(input);
   });
-  addTool(server, 'eve_market_book', 'Summarize visible public order books for items and stations in one region, including verified ranged buy orders.', {
-    type_id: itemId.optional(), type_ids: z.array(itemId).min(1).max(8).optional(),
+  addTool(server, 'eve_market_book', 'Summarize visible public order books for up to 8 item types and 6 locations in one region, including verified ranged buy orders.', {
+    type_id: itemId.optional(), type_ids: z.array(itemId).min(1).max(8).optional().describe('Up to 8 inventory type IDs per request.'),
     region_id: regionId,
     location_id: longId.optional().describe('Station or structure ID as a decimal string. Jita 4-4 is 60003760.'),
     location_ids: z.array(longId).min(1).max(6).optional(),
@@ -73,7 +74,7 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
     region_id: regionId,
     days: z.int().min(1).max(90).optional().describe('Number of completed UTC days. Defaults to 14.'),
   }, (input) => market.history(input));
-  addTool(server, 'eve_character_orders', 'List the authorized character’s active or historical market orders, including remaining quantities and order IDs.', {
+  addTool(server, 'eve_character_orders', 'List the authorized character’s active or historical market orders with item names, remaining quantities and order IDs.', {
     historical: z.boolean().optional().describe('Show historical orders instead of active orders.'), ...walletSelection,
     type_id: itemId.optional(),
     limit: z.int().min(1).max(50).optional().describe('Maximum displayed orders. Defaults to 25.'),
@@ -92,24 +93,24 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
     limit: z.int().min(1).max(50).optional().describe('Maximum displayed skills. Defaults to 30.'),
     offset: z.int().min(0).optional().describe('Pass next_offset from the previous tool response.'),
   }, (input) => character.skills(input));
-  addTool(server, 'eve_character_assets', 'List the authorized character’s personal inventory grouped by type and outer location. Optionally rank packaged hangar stock by ESI reference value to shortlist items for pricing.', {
+  addTool(server, 'eve_character_assets', 'List personal inventory and, in corporation mode when authorized, corporation Market Deliveries by type and outer location. Optionally rank packaged stock by ESI reference value.', {
     type_id: itemId.optional(), ...walletSelection,
     location_id: longId.optional().describe('Station, structure, or outer location ID as a decimal string.'),
-    rank_by_reference_value: z.boolean().optional().describe('Rank packaged items directly in hangars using ESI average prices. Defaults to false.'),
+    rank_by_reference_value: z.boolean().optional().describe('Rank packaged items in hangars and available corporation Market Deliveries using ESI average prices. Defaults to false.'),
     limit: z.int().min(1).max(50).optional().describe('Maximum displayed inventory groups. Defaults to 25.'),
     offset: z.int().min(0).optional().describe('Pass next_offset from the previous tool response.'),
   }, (input) => character.assets(input));
-  addTool(server, 'eve_value_inventory_item', 'Estimate after-tax ISK from selling a packaged item held in the character’s hangar, comparing visible local buy orders with listing at the best visible sell price.', {
+  addTool(server, 'eve_value_inventory_item', 'Estimate after-tax ISK from packaged stock in the character’s hangar or corporation Market Deliveries, comparing visible eligible bids and the best local listing price.', {
     type_id: itemId, ...walletSelection,
     region_id: region.describe('Region that contains the specified market location.'),
     location_id: longId.describe('Exact market location with the inventory. Use the decimal string from eve_character_assets.'),
-    quantity: id.optional().describe('Number of units to value. Defaults to the available packaged hangar quantity.'),
+    quantity: id.optional().describe('Number of units to value. Defaults to all available packaged stock at that location.'),
     faction_standing: z.number().min(-10).max(10).optional().describe('Raw faction standing for NPC broker fees. Defaults to zero.'),
     corporation_standing: z.number().min(-10).max(10).optional().describe('Raw station-owner corporation standing for NPC broker fees. Defaults to zero.'),
     broker_fee_percent: z.number().min(0).max(100).optional().describe('All-in broker rate shown in the market window. Use for Upwell listings or to override the estimate.'),
   }, (input) => character.value(input));
   addTool(server, 'eve_wallet_balance', 'Return available ISK for the personal wallet or selected corporation division.', walletSelection, (input) => wallet.balance(input));
-  addTool(server, 'eve_wallet_transactions', 'Sync and list retained market purchases and sales. Use next_from_id to backfill earlier ESI records.', {
+  addTool(server, 'eve_wallet_transactions', 'Sync and list retained market purchases and sales with transaction IDs and item names. Use next_from_id to backfill earlier ESI records.', {
     ...walletSelection, type_id: itemId.optional(), side: z.enum(['buy', 'sell']).optional(), since: timestamp,
     from_id: longId.optional(), backfill_pages: z.int().min(1).max(8).optional(), ...page,
   }, (input) => wallet.list('transaction', input));
@@ -118,6 +119,7 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
   }, (input) => wallet.list('journal', input));
   addTool(server, 'eve_trading_portfolio', 'Reconstruct a character’s trading portfolio from live balances, retained wallet records, active and historical orders, and inventory. Defaults to the last 24 hours for realized results and changes.', {
     ...walletSelection, since: timestamp, history_pages: z.int().min(1).max(8).optional(), limit: z.int().min(1).max(40).optional(),
+    include_personal_cost_basis: z.boolean().optional().describe('In corporation mode, reconcile the selected division and personal wallet as one FIFO inventory. Defaults to true for shared stock.'),
   }, (input) => portfolio.summarize(input));
   addTool(server, 'eve_scan_market', 'Screen one regional book for station trading opportunities using skill-adjusted fees, budget, regional history, competition and existing positions. A cold book can take several minutes to collect; call again if loading.', {
     ...walletSelection, station: station.optional(), region_id: region.optional(), budget: z.number().positive().optional(),
@@ -204,9 +206,9 @@ async function main() {
     return;
   }
   const esi = new Esi(settings, store, sso);
-  const universe = new Universe(esi, sso);
+  const universe = new Universe(esi, sso, new StaticData(settings, store));
   const market = new Market(esi, sso, universe, store);
-  const wallet = new Wallet(esi, sso, store, settings.corporationDivision);
+  const wallet = new Wallet(esi, sso, store, settings.corporationDivision, universe);
   const character = new Character(esi, sso, market, universe, wallet);
   const portfolio = new Portfolio(wallet, market, character, universe);
   const scanner = new Scanner(market, character, wallet, universe);

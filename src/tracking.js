@@ -19,24 +19,31 @@ export class TradeTracking {
 
   async capture() {
     for (const saved of this.wallet.sso.characters()) {
-      const scopes = this.wallet.defaultDivision ? [corporationWalletScope, corporationOrdersScope] : [walletScope];
-      if (!scopes.every((required) => saved.scopes.includes(required))) continue;
-      try {
-        const account = await this.wallet.account({ character_id: saved.id });
-        const key = `private:tracking:${this.wallet.owner(account)}:${saved.id}`;
-        const claimed = await this.store.exclusive(() => {
-          const now = Date.now();
-          if ((this.store.get(key) || 0) > now) return false;
-          this.store.set(key, now + time.hour, now + time.hour);
-          return true;
-        });
-        if (!claimed) continue;
-        await this.wallet.syncTransactions(account);
-        await this.wallet.syncJournal(account);
-        await this.market.characterOrders(account, false);
-        await this.market.characterOrders(account, true);
-      } catch (error) {
-        if (!(error instanceof UserError)) console.error(`Character trading history sync failed (${error.name}).`);
+      const wallets = [];
+      if (this.wallet.defaultDivision && [corporationWalletScope, corporationOrdersScope].every((required) => saved.scopes.includes(required))) {
+        wallets.push('corporation');
+      }
+      if (saved.scopes.includes(walletScope)) wallets.push('personal');
+      for (const wallet of wallets) {
+        try {
+          const account = await this.wallet.account({ character_id: saved.id, wallet });
+          const key = `private:tracking:${this.wallet.owner(account)}:${saved.id}`;
+          const claimed = await this.store.exclusive(() => {
+            const now = Date.now();
+            if ((this.store.get(key) || 0) > now) return false;
+            this.store.set(key, now + time.hour, now + time.hour);
+            return true;
+          });
+          if (!claimed) continue;
+          await this.wallet.syncTransactions(account);
+          await this.wallet.syncJournal(account);
+          if (wallet === 'corporation' || !this.wallet.defaultDivision) {
+            await this.market.characterOrders(account, false);
+            await this.market.characterOrders(account, true);
+          }
+        } catch (error) {
+          if (!(error instanceof UserError)) console.error(`Character trading history sync failed (${error.name}).`);
+        }
       }
     }
   }

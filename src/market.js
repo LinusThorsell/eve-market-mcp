@@ -79,7 +79,13 @@ export class Market {
 
     let system = targetSystem ?? local.find((order) => order.system_id)?.system_id;
     if (!system && /^6\d{7}$/.test(location)) {
-      const station = await this.universe.station(location);
+      let station;
+      try {
+        station = await this.universe.station(location);
+      } catch (error) {
+        if (!(error instanceof UserError)) throw error;
+        return { orders: local, unresolved: remote.length };
+      }
       if (station.region_id !== region) throw new UserError('The selected station is in a different region.');
       system = station.system_id;
     }
@@ -124,14 +130,17 @@ export class Market {
   async book({ type_id, type_ids, region_id = forge, location_id, location_ids, limit = 5 }) {
     const routes = new Map();
     const books = [];
-    for (const id of new Set(type_ids || [type_id])) {
+    const ids = [...new Set(type_ids || [type_id])];
+    for (const id of ids) {
       const { data, freshness } = await this.regionBook(id, region_id);
       for (const location of new Set(location_ids || [location_id])) {
         const projected = location ? await this.eligibleOrders(data, location, region_id, routes) : { orders: data };
         books.push(this.summarizeBook(projected.orders, id, region_id, location, freshness, limit, projected.unresolved));
       }
     }
-    return type_ids || location_ids ? { books } : books[0];
+    const { names, error } = await this.universe.itemNames(ids);
+    for (const book of books) book.item_name = names.get(book.type_id) ?? null;
+    return type_ids || location_ids ? { books, name_lookup_error: error } : { ...books[0], name_lookup_error: error };
   }
 
   async history({ type_id, region_id = forge, days = 14 }) {
@@ -210,10 +219,11 @@ export class Market {
     const matches = data.filter((order) => (character.corporation_id || order.is_corporation !== true)
       && (type_id === undefined || order.type_id === type_id))
       .sort((a, b) => b.issued.localeCompare(a.issued) || b.order_id.localeCompare(a.order_id));
+    const named = await this.universe.withItemNames(matches.slice(offset, offset + limit).map(visibleOrder));
     return {
       character: { id, name }, wallet: walletLabel(character), historical, freshness, total_orders: matches.length,
       next_offset: offset + limit < matches.length ? offset + limit : null,
-      orders: matches.slice(offset, offset + limit).map(visibleOrder),
+      orders: named.rows, name_lookup_error: named.error,
     };
   }
 
@@ -243,19 +253,30 @@ export class Market {
     const crosses = shouldReprice && eligible.orders.some((row) => row.is_buy_order !== Boolean(order.is_buy_order)
       && !ids.has(row.order_id) && (order.is_buy_order ? competitive >= row.price : competitive <= row.price));
     if (quoteMatches && crosses) tip = 'The next competitive tick crosses a visible opposing order. Check the market window before pricing it as a resting order.';
-    const fee = quoteMatches && shouldReprice && !crosses && getFees ? await getFees(order.location_id, character.id) : null;
+    let fee = null;
+    let feeError = null;
+    if (quoteMatches && shouldReprice && !crosses && getFees) {
+      try {
+        fee = await getFees(order.location_id, character.id);
+      } catch (error) {
+        if (!(error instanceof UserError)) throw error;
+        feeError = error.message;
+      }
+    }
     const estimatedFee = fee?.broker_percent == null ? null : relistFee(order, competitive, fee.broker_percent, fee.relist_discount_percent);
+    const { names, error: nameError } = await this.universe.itemNames([order.type_id]);
+    const itemName = names.get(order.type_id) ?? null;
     return {
-      order: visibleOrder(order), own_freshness: own.freshness, market_freshness: book.freshness,
+      order: { ...visibleOrder(order), item_name: itemName }, own_freshness: own.freshness, market_freshness: book.freshness,
       wallet: walletLabel(character),
       order_and_price_match_market: quoteMatches,
-      best_competing_order: best,
+      best_competing_order: best ? { ...best, item_name: itemName } : null,
       better_priced_orders: quoteMatches ? better.length : null,
       units_on_better_priced_orders: quoteMatches ? better.reduce((sum, candidate) => sum + candidate.volume_remain, 0) : null,
       next_competitive_price_isk: quoteMatches ? competitive : null,
       next_tick_crosses_visible_order: quoteMatches ? crosses : null,
       estimated_relisting_fee_isk: estimatedFee,
-      fee_inputs: fee,
+      fee_inputs: fee, fee_lookup_error: feeError, name_lookup_error: nameError,
       unresolved_ranged_buy_orders: eligible.unresolved,
       coverage: 'Visible same-side orders covering this location. Your visible active orders are excluded.',
       tip,

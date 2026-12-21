@@ -1,4 +1,4 @@
-import { assetsScope, compatibilityDate, corporationRolesScope, queueScope, skillsScope, standingsScope, time, UserError, version } from './config.js';
+import { assetsScope, compatibilityDate, corporationAssetsScope, corporationRolesScope, queueScope, skillsScope, standingsScope, time, UserError, version } from './config.js';
 import { inventoryBasis, reconcile, walletLabel } from './wallet.js';
 
 const tradeSkills = new Map([
@@ -63,13 +63,17 @@ export function groupAssets(assets, typeId, locationId) {
     group.total_quantity += asset.quantity;
     if (asset.is_singleton) group.singleton_quantity += asset.quantity;
     if (asset.is_blueprint_copy) group.blueprint_copy_quantity += asset.quantity;
-    if (!asset.is_singleton && !asset.is_blueprint_copy && asset.location_flag === 'Hangar'
-        && location.location_id === asset.location_id) {
-      group.packaged_in_hangar += asset.quantity;
+    if (!asset.is_singleton && !asset.is_blueprint_copy && location.location_id === asset.location_id) {
+      if (asset.location_flag === 'Hangar') group.packaged_in_hangar += asset.quantity;
+      if (asset.location_flag === 'CorpDeliveries') {
+        group.packaged_in_corporation_deliveries = (group.packaged_in_corporation_deliveries ?? 0) + asset.quantity;
+      }
     }
   }
   return [...groups.values()];
 }
+
+export const packagedTradingStock = (group) => group.packaged_in_hangar + (group.packaged_in_corporation_deliveries ?? 0);
 
 function estimateProceeds(gross, taxPercent, brokerPercent) {
   const tax = gross * taxPercent / 100;
@@ -140,19 +144,6 @@ export class Character {
     return result;
   }
 
-  async itemNames(typeIds) {
-    const ids = [...new Set(typeIds)].sort((a, b) => a - b);
-    if (!ids.length) return { names: new Map(), error: null };
-    try {
-      const entry = await this.esi.read('/universe/names/', {}, { post: ids, fallback: time.day });
-      const names = new Map(entry.body.filter(({ category }) => category === 'inventory_type').map((row) => [row.id, row.name]));
-      return { names, error: null };
-    } catch (error) {
-      if (!(error instanceof UserError)) throw error;
-      return { names: new Map(), error: error.message };
-    }
-  }
-
   async fetchSkills(id) {
     const entry = await this.esi.read(`/characters/${id}/skills/`, {}, {
       characterId: id, requiredScope: skillsScope, fallback: time.hour,
@@ -169,7 +160,7 @@ export class Character {
     const matches = data.skills.filter((skill) => (skill_id === undefined || skill_id === skill.skill_id)
       && (!trade_only || tradeSkills.has(skill.skill_id))).sort((a, b) => a.skill_id - b.skill_id);
     const visible = matches.slice(offset, offset + limit);
-    const { names, error } = await this.itemNames(visible.map((row) => row.skill_id).filter((typeId) => !tradeSkills.has(typeId)));
+    const { names, error } = await this.universe.itemNames(visible.map((row) => row.skill_id).filter((typeId) => !tradeSkills.has(typeId)));
     return {
       character: { id, name }, freshness, total_skill_points: data.total_sp, unallocated_skill_points: data.unallocated_sp ?? 0,
       fees_at_neutral_standings: tradingFees(data.skills),
@@ -188,6 +179,23 @@ export class Character {
     });
   }
 
+  async fetchTradingAssets(account) {
+    const personal = await this.fetchAssets(account.id);
+    if (!account.corporation_id) return { ...personal, corporation_deliveries: null };
+    try {
+      this.sso.session(corporationAssetsScope, account.id);
+      const corporate = await this.esi.array(`/corporations/${account.corporation_id}/assets/`, {}, {
+        characterId: account.id, requiredScope: corporationAssetsScope, fallback: time.hour, paginated: true, idField: 'item_id', maxPages: 40,
+      });
+      const owned = new Set(personal.data.map(({ item_id }) => item_id));
+      const deliveries = corporate.data.filter((asset) => asset.location_flag === 'CorpDeliveries' && !owned.has(asset.item_id));
+      return { ...personal, data: personal.data.concat(deliveries), corporation_deliveries: { status: 'available', freshness: corporate.freshness } };
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      return { ...personal, corporation_deliveries: { status: 'unavailable', freshness: null, error: error.message } };
+    }
+  }
+
   async standings({ character_id, limit = 30, offset = 0, station, faction_id }) {
     const { id, name } = this.sso.session(standingsScope, character_id);
     const { data, freshness } = await this.esi.array(`/characters/${id}/standings/`, {}, {
@@ -195,7 +203,7 @@ export class Character {
     });
     const rows = [...data].sort((a, b) => b.standing - a.standing || a.from_id - b.from_id);
     const location = station ? await this.universe.station(station) : null;
-    const faction = location ? faction_id ?? hubFactions.get(location.location_id) ?? location.faction_id : faction_id;
+    const faction = location ? faction_id ?? location.faction_id ?? hubFactions.get(location.location_id) : faction_id;
     return {
       character: { id, name }, freshness, next_offset: offset + limit < rows.length ? offset + limit : null,
       standings: rows.slice(offset, offset + limit), station: location,
@@ -242,10 +250,12 @@ export class Character {
     const character = this.wallet.usesCorporation(walletInput) ? await this.wallet.account(walletInput) : this.sso.session(assetsScope, character_id);
     this.sso.session(assetsScope, character.id);
     const { id, name } = character;
-    const { data, freshness } = await this.fetchAssets(id);
+    const { data, freshness, corporation_deliveries } = await this.fetchTradingAssets(character);
     const groups = groupAssets(data, type_id, location_id);
     const records = this.wallet?.records(character);
-    const basis = records?.transactions.length ? reconcile(records.transactions, records.journal, new Date().toISOString()).lots : null;
+    const personalRecords = this.wallet.personalRecords(character);
+    const basis = records?.transactions.length || personalRecords?.transactions.length
+      ? reconcile(records.transactions, records.journal, new Date().toISOString(), personalRecords).lots : null;
     let priceFreshness = null;
     if ((rank_by_reference_value || basis?.size) && groups.length) {
       const prices = await this.esi.array('/markets/prices/', {}, { fallback: time.day });
@@ -256,28 +266,31 @@ export class Character {
         const average = byType.get(group.type_id) ?? null;
         group.reference_unit_price_isk = average;
         group.reference_packaged_hangar_value_isk = average === null ? null : isk(group.packaged_in_hangar * average);
+        group.reference_packaged_deliveries_value_isk = average === null ? null : isk((group.packaged_in_corporation_deliveries ?? 0) * average);
+        group.reference_packaged_stock_value_isk = average === null ? null : isk(packagedTradingStock(group) * average);
       }
     }
     if (basis?.size) {
       const locationsByType = new Map();
       for (const group of groupAssets(data, type_id)) {
-        if (group.packaged_in_hangar) locationsByType.set(group.type_id, (locationsByType.get(group.type_id) || 0) + 1);
+        if (packagedTradingStock(group)) locationsByType.set(group.type_id, (locationsByType.get(group.type_id) || 0) + 1);
       }
       for (const group of groups) {
-        if (locationsByType.get(group.type_id) !== 1 || !group.packaged_in_hangar) continue;
-        const cost = inventoryBasis(basis.get(group.type_id), group.packaged_in_hangar);
+        if (locationsByType.get(group.type_id) !== 1 || !packagedTradingStock(group)) continue;
+        const cost = inventoryBasis(basis.get(group.type_id), packagedTradingStock(group));
         group.acquisition = cost;
         group.unrealized_on_matched_units_isk = cost.fifo_cost_isk === null || group.reference_unit_price_isk == null ? null
           : isk(cost.fifo_matched_quantity * group.reference_unit_price_isk - cost.fifo_cost_isk);
       }
     }
-    groups.sort((a, b) => (rank_by_reference_value ? (b.reference_packaged_hangar_value_isk ?? -1) - (a.reference_packaged_hangar_value_isk ?? -1) : 0)
+    groups.sort((a, b) => (rank_by_reference_value ? (b.reference_packaged_stock_value_isk ?? -1) - (a.reference_packaged_stock_value_isk ?? -1) : 0)
       || b.total_quantity - a.total_quantity || a.type_id - b.type_id || String(a.location_id).localeCompare(String(b.location_id)));
     const visible = groups.slice(offset, offset + limit);
-    const { names, error } = await this.itemNames(visible.map((row) => row.type_id));
+    const { names, error } = await this.universe.itemNames(visible.map((row) => row.type_id));
     return {
       character: { id, name }, freshness, reference_price_freshness: priceFreshness,
-      holding_scope: 'Character personal inventory', cost_basis_wallet: walletLabel(character),
+      holding_scope: corporation_deliveries?.status === 'available' ? 'Character personal inventory and corporation-wide Market Deliveries' : 'Character personal inventory',
+      corporation_deliveries, cost_basis_wallet: walletLabel(character), includes_personal_wallet_basis: Boolean(personalRecords?.transactions.length),
       price_note: priceFreshness ? 'ESI average prices are indicative. Acquisition cost is estimated from retained market purchases and shown by location only when packaged stock is at a single location.' : null,
       total_matching_groups: groups.length, next_offset: offset + limit < groups.length ? offset + limit : null,
       name_lookup_error: error,
@@ -291,16 +304,18 @@ export class Character {
     const { id, name } = account;
     this.sso.session(assetsScope, id);
     this.sso.session(skillsScope, id);
-    const assets = await this.fetchAssets(id);
+    const assets = await this.fetchTradingAssets(account);
     const stacks = groupAssets(assets.data, type_id, location_id);
-    const available = stacks.reduce((sum, group) => sum + group.packaged_in_hangar, 0);
+    const hangar = stacks.reduce((sum, group) => sum + group.packaged_in_hangar, 0);
+    const deliveries = stacks.reduce((sum, group) => sum + (group.packaged_in_corporation_deliveries ?? 0), 0);
+    const available = hangar + deliveries;
     const units = quantity ?? available;
     if (!available || units > available) {
-      throw new UserError(`Your inventory snapshot shows ${available} packaged units of this type directly in the hangar at this location.`);
+      throw new UserError(`Your inventory snapshot shows ${available} packaged units of this type at this location.`);
     }
 
-    const details = await this.esi.read(`/universe/types/${type_id}/`, {}, { fallback: time.day });
-    if (!details.body?.market_group_id) throw new UserError('ESI lists no regular market group for this item type.');
+    const details = await this.universe.itemType(type_id);
+    if (!details.market_group_id) throw new UserError('CCP static data lists no regular market group for this item type.');
     const fees = await this.fees({ character_id: id, location_id, faction_standing, corporation_standing, broker_fee_percent });
     const { data, freshness } = await this.market.regionBook(type_id, region_id);
     const filtered = await this.market.eligibleOrders(data, location_id, region_id);
@@ -317,9 +332,11 @@ export class Character {
       ...estimateProceeds(bestAsk * units, fees.sales_tax_percent, broker),
     } : null;
     return {
-      character: { id, name }, item_name: details.body.name, type_id, region_id, location_id,
-      wallet: walletLabel(account), holding_scope: 'Character personal hangar',
-      requested_quantity: units, packaged_units_in_hangar: available,
+      character: { id, name }, item_name: details.name, type_id, region_id, location_id,
+      wallet: walletLabel(account), holding_scope: assets.corporation_deliveries?.status === 'available'
+        ? 'Character personal hangar and corporation-wide Market Deliveries' : 'Character personal hangar',
+      requested_quantity: units, packaged_units_in_hangar: hangar, packaged_units_in_corporation_deliveries: deliveries,
+      corporation_deliveries: assets.corporation_deliveries,
       assets_freshness: assets.freshness, skills_freshness: fees.freshness, market_freshness: freshness,
       own_orders_freshness: own?.freshness ?? null, sales_tax_percent: fees.sales_tax_percent,
       sell_to_visible_bids: sellToBids(bids, units, fees.sales_tax_percent),
