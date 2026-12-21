@@ -1,0 +1,118 @@
+import { searchScope, time, UserError } from './config.js';
+
+const hubNames = new Map([
+  ['jita', '60003760'], ['jita 4-4', '60003760'], ['amarr', '60008494'], ['dodixie', '60011866'],
+  ['rens', '60004588'], ['hek', '60005686'],
+]);
+
+function editDistance(a, b) {
+  let prev = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j += 1) {
+      row[j] = Math.min(row[j - 1] + 1, prev[j] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = row;
+  }
+  return prev[b.length];
+}
+
+export class Universe {
+  constructor(esi, sso) {
+    this.esi = esi;
+    this.sso = sso;
+  }
+
+  async get(path, fallback = time.day) {
+    const row = await this.esi.read(path, {}, { fallback });
+    return this.esi.snapshot(row, row.body);
+  }
+
+  async names(ids) {
+    if (!ids.length) return [];
+    const row = await this.esi.read('/universe/names/', {}, { post: [...new Set(ids)].sort((a, b) => a - b), fallback: time.day });
+    return row.body;
+  }
+
+  async resolve({ name, names, fuzzy = false, limit = 8, character_id }) {
+    const queries = [...new Set(names || [name])].sort((a, b) => a.localeCompare(b));
+    const entry = await this.esi.read('/universe/ids/', {}, { post: queries, fallback: time.day });
+    const { freshness } = this.esi.snapshot(entry, null);
+    const { inventory_types = [], regions = [], stations = [], systems = [] } = entry.body;
+    const result = { inventory_types, regions, stations, systems, freshness };
+    if (name) result.name = name;
+    else result.names = queries;
+    if (!fuzzy) return result;
+
+    const exact = new Set([inventory_types, regions, stations, systems].flat().map((row) => row.name.toLowerCase()));
+    result.suggestions = Object.create(null);
+    for (const query of queries.filter((value) => !exact.has(value.toLowerCase()))) {
+      result.suggestions[query] = await this.search(query, limit, character_id);
+    }
+    return result;
+  }
+
+  async search(query, limit, characterId) {
+    const character = this.sso.session(searchScope, characterId);
+    const options = { characterId: character.id, requiredScope: searchScope, fallback: time.day };
+    const terms = [query, query.slice(0, Math.ceil(query.length * 0.6)), query.slice(-Math.ceil(query.length * 0.6))];
+    for (const term of new Set(terms.filter((part) => part.length >= 3))) {
+      const { body } = await this.esi.read(`/characters/${character.id}/search/`, {
+        categories: 'inventory_type,station,region,solar_system', search: term, strict: false,
+      }, options);
+      const candidates = Object.values(body).flat().slice(0, 60);
+      if (!candidates.length) continue;
+      const results = await this.names(candidates);
+      const needle = query.toLowerCase();
+      return results.map((item) => {
+        const label = item.name.toLowerCase();
+        return { item, score: label.includes(needle) ? 0 : editDistance(needle, label) };
+      }).sort((a, b) => a.score - b.score || a.item.name.localeCompare(b.item.name)).slice(0, limit).map(({ item }) => item);
+    }
+    return [];
+  }
+
+  async station(value) {
+    const raw = String(value).trim();
+    const hub = hubNames.get(raw.toLowerCase());
+    let id = hub || (/^6\d{7}$/.test(raw) ? raw : null);
+    if (!id) {
+      const matches = await this.resolve({ name: raw });
+      if (matches.stations.length !== 1) throw new UserError('Provide an exact NPC station name or an NPC station ID.');
+      id = String(matches.stations[0].id);
+    }
+    const { data: station } = await this.get(`/universe/stations/${id}/`);
+    const system = station.system_id ?? station.solar_system_id;
+    const { data: systemInfo } = await this.get(`/universe/systems/${system}/`);
+    const { data: constellation } = await this.get(`/universe/constellations/${systemInfo.constellation_id}/`);
+    return { location_id: id, name: station.name ?? station.station_name, system_id: system,
+      region_id: constellation.region_id, corporation_id: station.owner, faction_id: constellation.faction_id ?? systemInfo.faction_id ?? null };
+  }
+
+  async route(origin, destination, preference = 'Shorter') {
+    if (origin === destination) return { systems: [origin], jumps: 0, freshness: null };
+    const entry = await this.esi.read(`/route/${origin}/${destination}`, {}, {
+      post: { preference, security_penalty: 50 }, fallback: time.day,
+    });
+    const systems = entry.body;
+    if (!Array.isArray(systems) || systems[0] !== origin || systems.at(-1) !== destination) throw new UserError('ESI did not return the expected route.');
+    return { systems, jumps: systems.length - 1, freshness: this.esi.snapshot(entry, null).freshness };
+  }
+
+  async activity(systemId) {
+    const jumps = await this.get('/universe/system_jumps/', time.hour);
+    const kills = await this.get('/universe/system_kills/', time.hour);
+    return { system_id: systemId,
+      jumps: jumps.data.find((row) => row.system_id === systemId) ?? null,
+      kills: kills.data.find((row) => row.system_id === systemId) ?? null,
+      jumps_freshness: jumps.freshness, kills_freshness: kills.freshness,
+      note: 'ESI totals represent a recent reporting window. A missing row means ESI provided no row for this system.' };
+  }
+
+  async itemInfo(typeId) {
+    const { data, freshness } = await this.get(`/universe/types/${typeId}/`);
+    const group = await this.get(`/universe/groups/${data.group_id}/`);
+    const category = await this.get(`/universe/categories/${group.data.category_id}/`);
+    return { ...data, type_id: typeId, group_name: group.data.name, category_name: category.data.name, freshness };
+  }
+}

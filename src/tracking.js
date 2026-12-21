@@ -1,0 +1,43 @@
+import { corporationOrdersScope, corporationWalletScope, time, UserError, walletScope } from './config.js';
+
+export class TradeTracking {
+  constructor(wallet, market, store) {
+    Object.assign(this, { wallet, market, store });
+  }
+
+  start(delay = 5 * time.minute) {
+    setTimeout(async () => {
+      try {
+        await this.capture();
+      } catch (error) {
+        if (!(error instanceof UserError)) console.error(`Trading history sync failed (${error.name}).`);
+      } finally {
+        this.start(65 * time.minute);
+      }
+    }, delay).unref();
+  }
+
+  async capture() {
+    for (const saved of this.wallet.sso.characters()) {
+      const scopes = this.wallet.defaultDivision ? [corporationWalletScope, corporationOrdersScope] : [walletScope];
+      if (!scopes.every((required) => saved.scopes.includes(required))) continue;
+      try {
+        const account = await this.wallet.account({ character_id: saved.id });
+        const key = `private:tracking:${this.wallet.owner(account)}:${saved.id}`;
+        const claimed = await this.store.exclusive(() => {
+          const now = Date.now();
+          if ((this.store.get(key) || 0) > now) return false;
+          this.store.set(key, now + time.hour, now + time.hour);
+          return true;
+        });
+        if (!claimed) continue;
+        await this.wallet.syncTransactions(account);
+        await this.wallet.syncJournal(account);
+        await this.market.characterOrders(account, false);
+        await this.market.characterOrders(account, true);
+      } catch (error) {
+        if (!(error instanceof UserError)) console.error(`Character trading history sync failed (${error.name}).`);
+      }
+    }
+  }
+}

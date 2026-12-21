@@ -1,0 +1,170 @@
+# EVE Market MCP
+
+A read-only MCP server for EVE Online’s Tranquility market. It reads order books, trade history, skills, inventory, and personal or corporation trading wallets. It keeps wallet records and order observations on disk so a new chat can reconstruct your trading portfolio.
+
+## EVE application permissions
+
+In [My Applications](https://developers.eveonline.com/applications), choose **Authentication & API Access**, register `http://127.0.0.1:8765/callback` as the callback URL, and enable these permissions. The standard login requests them together. [CCP registration guide](https://docs.esi.evetech.net/docs/sso/creating_sso_application.html) · [EVE SSO and PKCE](https://developers.eveonline.com/docs/services/sso/)
+
+- `esi-markets.read_character_orders.v1`
+- `esi-skills.read_skills.v1`
+- `esi-assets.read_assets.v1`
+- `esi-wallet.read_character_wallet.v1`
+- `esi-characters.read_standings.v1`
+- `esi-skills.read_skillqueue.v1`
+- `esi-search.search_structures.v1` for the authenticated ESI search endpoint used to find partial or approximate public names
+
+## Run with Docker
+
+Build the image on your Docker host from this directory. The image includes OpenAI’s Secure MCP Tunnel client for Linux `amd64` and `arm64`. [OpenAI’s tunnel container image](https://github.com/openai/tunnel-client/pkgs/container/tunnel-client)
+
+```sh
+docker build -t eve-market-mcp .
+```
+
+For a new deployment, create the runtime configuration file with owner-only permissions.
+
+```sh
+install -m 600 .env.docker.example .env.docker
+```
+
+Fill in `.env.docker` with your contact email and the Client ID from the [EVE application setup](#eve-application-permissions). To use public market tools only, leave `EVE_CLIENT_ID` empty.
+
+Set `CONTROL_PLANE_TUNNEL_ID` to your tunnel ID and `CONTROL_PLANE_API_KEY` to a runtime key with tunnel access. Associate the tunnel with the personal ChatGPT workspace where you’ll use it. Keep the environment file on the host. [Platform tunnel settings](https://platform.openai.com/settings/organization/tunnels) · [Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
+
+```sh
+docker run -d --init --name eve-market-mcp --restart unless-stopped \
+  --env-file .env.docker \
+  --mount type=volume,source=eve-market-state,target=/var/lib/eve-market \
+  eve-market-mcp
+```
+
+Run the one-time character login from the Docker host. Open the printed EVE SSO link in your workstation browser and authorize your character. After the browser redirects to `127.0.0.1`, copy the complete URL from its address bar into the login prompt. The loopback page may show a connection error. The container uses the returned authorization code and keeps the character tokens in the named volume.
+
+```sh
+docker exec -it eve-market-mcp eve-market login
+```
+
+The container uses an outbound tunnel. Check it with `docker inspect -f '{{.State.Health.Status}}' eve-market-mcp` or `docker logs eve-market-mcp`. Once healthy, add a custom MCP server in ChatGPT Plugins and choose **Tunnel** with the same tunnel ID. Keep the plugin private to your user because callers could read the saved characters’ financial records. [ChatGPT connection guide](https://developers.openai.com/plugins/deploy/connect-chatgpt)
+
+Reuse `eve-market-state` when replacing the container to retain character authorizations, trade history, the ESI cache, and rate-limit cooldowns. If you reuse a tunnel ID from a workstation or a previous container, stop that client before starting this one. `docker exec eve-market-mcp eve-market logout` clears all local authorizations and retained private records. [Docker named volumes](https://docs.docker.com/engine/storage/volumes/) · [Tunnel stdio deployment limits](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/configuration.md#stdio-deployment-limits)
+
+## Set up without Docker
+
+Install Node.js 24 or newer on Linux or macOS, then run these commands from this directory.
+
+```sh
+npm ci
+cp .env.example .env
+```
+
+1. Set `EVE_ESI_CONTACT` in `.env` to an email CCP can use to contact you about the app. You can already use the public market tools after this step.
+2. Set up your [EVE application permissions](#eve-application-permissions) and copy your Client ID to `EVE_CLIENT_ID` in `.env`.
+3. Run `npm run login`, open the printed EVE SSO URL in a browser on the same machine, and choose your trading character. If you change `EVE_CALLBACK_PORT`, update the registered callback URL to match.
+
+The server stores the EVE authorization and market cache in a database owned by your OS user. `.env` is loaded from this project directory, even when the MCP client starts the server from another directory. Leave `EVE_STATE_DIR` at its default or use the same path for each client on this host so that they share cache expiry, cooldowns, and token rotation. `npm run logout` clears the local authorization and private snapshots. To revoke the grant at CCP, use [Authorized Applications](https://developers.eveonline.com/authorized-apps).
+
+## Connect to Codex
+
+From the project directory, register the stdio command and then start a new Codex session.
+
+```sh
+codex mcp add eve-market -- "$(command -v node)" "$PWD/src/index.js"
+```
+
+The Node entry point reserves stdout for MCP messages. [Codex MCP documentation](https://developers.openai.com/codex/mcp/)
+
+## Connect to ChatGPT
+
+Use a Secure MCP Tunnel in a personal workspace where you control who can invoke this plugin. The calling ChatGPT session can read trading data for the locally authorized characters and configured wallet division.
+
+1. Create a tunnel in [Platform tunnel settings](https://platform.openai.com/settings/organization/tunnels) and associate it with the ChatGPT workspace you’ll use. Install `tunnel-client` and set `CONTROL_PLANE_API_KEY` locally, following the [Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels).
+2. From this project, configure the local stdio profile and keep it running. Replace the sample tunnel ID with yours.
+
+   ```sh
+   tunnel-client init \
+     --sample sample_mcp_stdio_local \
+     --profile eve-market \
+     --tunnel-id tunnel_0123456789abcdef0123456789abcdef \
+     --mcp-command "\"$(command -v node)\" \"$PWD/src/index.js\""
+   tunnel-client doctor --profile eve-market --explain
+   tunnel-client run --profile eve-market
+   ```
+
+3. In ChatGPT Plugins, select **Add custom MCP server**, choose **Tunnel**, and select the tunnel. Keep the plugin private to your user. Availability depends on your ChatGPT workspace permissions. [ChatGPT connection guide](https://developers.openai.com/plugins/deploy/connect-chatgpt)
+
+## Tools
+
+| Tool | Result |
+| --- | --- |
+| `eve_resolve_name` | Exact-name resolution individually or in batches, with authenticated partial and approximate matching |
+| `eve_market_book` | Public bids and asks for multiple items and stations in one region, including verified ranged buy orders |
+| `eve_market_history` | Regional daily trades, rolling volume, median daily price, price trend, and volatility |
+| `eve_character_orders` | Active or historical orders with remaining quantities and order IDs |
+| `eve_review_order` | Your order versus visible competitors, a valid competitive tick, and an estimated relisting fee |
+| `eve_character_skills` | Active and trained levels, order-slot usage, sales tax, broker rates at neutral standings, and relist discount |
+| `eve_character_assets` | Personal inventory grouped by type and location, with reference prices, estimated FIFO acquisition cost, and unrealized value where supported |
+| `eve_value_inventory_item` | After-tax proceeds across eligible visible bids, with quantity coverage and an alternative listing estimate |
+| `eve_wallet_balance` | Available ISK in the personal wallet or selected corporation division |
+| `eve_wallet_transactions` | Retained completed market purchases and sales, with ESI cursor backfill |
+| `eve_wallet_journal` | Retained fees, tax, escrow, transfers, and other wallet entries |
+| `eve_trading_portfolio` | Cash, active orders and escrow, inventory valuation, period profit, and observed order changes |
+| `eve_scan_market` | Station-trading candidates from one region’s cached order book, ranked with fees, regional history, budget, and current exposure |
+| `eve_trade_profitability` | Fee-adjusted profit, ROI, break-even price, and maximum profitable purchase tick |
+| `eve_list_characters` | Saved characters and their authorized scopes |
+| `eve_character_standings` | Raw standings, including NPC broker fee inputs for a selected station where known |
+| `eve_compare_markets` | Quotes and quantities for the same item across hubs |
+| `eve_item_info` | Item attributes, volume, inventory category, and market group |
+| `eve_route` | Public stargate route and jump count between two solar systems |
+| `eve_system_activity` | Reported jumps, ship kills, NPC kills, and pod kills for a solar system |
+| `eve_skill_queue` | Training queue for one character or all eligible saved characters |
+
+Try asking “Show Tritanium bids and asks at Jita 4-4, compare with the last 14 completed days of regional volume, and tell me what fees and liquidity could do to the trade.” To review your orders, ask “Show my active sell orders, then check whether my largest remaining order has visible competitors with better prices.” Regional figures aggregate locations. A station filter considers where orders were placed. Buy range, minimum quantities, taxes, and fees can change what you can fill profitably.
+
+## Upgrade an existing EVE login
+
+Add the missing [EVE application permissions](#eve-application-permissions) and run the standard login for each character you use. `eve_list_characters` shows your saved characters and scopes. Private tools accept `character_id` and default to the most recently authorized character.
+
+For Docker, rebuild with `docker build -t eve-market-mcp .` and recreate the container using the same `.env.docker` file and `eve-market-state` volume. Then run:
+
+```sh
+docker exec -it eve-market-mcp eve-market login
+```
+
+For a local installation, run:
+
+```sh
+npm run login
+```
+
+In ChatGPT, refresh the plugin’s tools after deploying the new version so it discovers the additions.
+
+Try asking “Rank my packaged items at Jita 4-4 by reference value, then compare selling one of the top items to local buy orders versus listing it.” Reference values use ESI averages. The sale estimate checks current visible orders for the chosen item and location, excludes the character’s own visible orders, and accounts for bid quantities and minimum volumes. It prices packaged units directly in the hangar. Assembled items, blueprint copies, and contents of containers still appear in the inventory counts.
+
+Sales tax uses active Accounting. The NPC broker rate uses active Broker Relations and available raw faction and corporation standings. You can provide standings explicitly or supply the all-in broker rate shown in the market window. Use that all-in rate for Upwell listings. Advanced Broker Relations gives the relist discount. [CCP’s broker fee and sales tax rules](https://support.eveonline.com/hc/en-us/articles/203218962-Broker-Fee-and-Sales-Tax) · [Advanced Broker Relations](https://everef.net/types/16597)
+
+## Portfolio and scanning
+
+Ask “How is our EVE trading doing today? Show available ISK, committed capital, orders that changed, and the best and worst matched sales.” The portfolio defaults to a rolling 24-hour reporting period. Give a timestamp for a specific session or day.
+
+- The running server refreshes retained wallet records and active and historical orders roughly hourly, with one shared capture slot per character across local clients. Lazy reads also sync the relevant record. Set `EVE_TRADE_TRACKING=false` to use tool-driven sync alone.
+- Wallet rows are deduplicated by exact ESI IDs within each personal wallet or corporation division. `eve_wallet_transactions` returns `next_from_id` when an older page may be available. The archive only contains rows ESI returned, so history from before deployment and long gaps between syncs may be incomplete.
+- FIFO is estimated by wallet and item type from retained market purchases. It includes fees with an explicit wallet transaction link and reports sales with unknown cost basis separately. Portfolio fee totals include costs without such a link. An order’s terminal state comes from ESI’s historical orders. Observation time records when the server saw the change, since ESI order history has no terminal timestamp.
+- The scanner loads one region’s order book with the shared ESI cache and request pacing. A cold book can take several minutes. Call the scanner again when it reports `loading_regional_snapshot`. It fetches regional history only for a bounded shortlist and returns `next_candidate_offset` for more candidates. [CCP’s market order rate limit](https://developers.eveonline.com/blog/market-orders-rate-limit-rolls-out-on-february-24-2026)
+- Scanner quantities and profits are estimates for individual two-sided trades with assumed fills. Use `eve_market_book`, `eve_market_history`, and `eve_trade_profitability` to verify the spread, competition, fee assumptions, and budget before acting. Ranged bids that exceed the route-check budget are reported as unresolved. [CCP’s market order matching rules](https://support.eveonline.com/hc/en-us/articles/203218932-Buy-and-Sell-Orders)
+
+## Trade with a corporation wallet
+
+For a character who withdraws purchased items into their own hangar and places orders using the corporation wallet, set `EVE_CORPORATION_WALLET_DIVISION` to your actual division number from `1` to `7` in `.env.docker` or `.env`. The tools then use that division by default. To use the personal wallet for an individual call, pass `wallet: "personal"`. [CCP corporation wallets](https://support.eveonline.com/hc/en-us/articles/203209582-Corporation-Wallet-and-Corporation-Taxes)
+
+Add `esi-wallet.read_corporation_wallets.v1` and `esi-markets.read_corporation_orders.v1` in the EVE developer portal. The character needs a role that can read the wallet division, typically Accountant or Junior Accountant, and a role that can read corporation orders, typically Accountant or Trader. After rebuilding and recreating the Docker container with its existing volume, run `docker exec -it eve-market-mcp eve-market login` again. The standard login requests the corporation scopes automatically when a default division is configured. To enable corporation calls without setting a default division, pass `--corporation` to the login command and supply `wallet_division` on each corporation tool call. [ESI wallet API](https://hiherto-elements.github.io/es-next-modules/esi/file/esi/Wallet.js.html) · [ESI corporation order roles](https://github.com/puffingprie/eve-esi-python/blob/main/docs/MarketApi.md)
+
+The portfolio combines the selected division’s wallet and FIFO purchases with personal hangar stock and corp orders issued by your character in that division. Items still in corporation Market Deliveries are outside the inventory valuation. The division’s transaction feed has no field for the member who issued the underlying order, so its profit and fees are division-wide. Corp historical orders with an unidentified issuer stay outside the character’s order history. [CCP corporation market deliveries](https://support.eveonline.com/hc/en-us/articles/203280351-Corporation-Orders-and-Market-Deliveries) · [ESI corporation transaction fields](https://docs.rs/eve-esi-client/latest/eve_esi_client/types/struct.CorporationsCorporationIdWalletsDivisionTransactionsGetItem.html) · [ESI corporation order history fields](https://eve-esi.hexdocs.pm/EveESI.Model.GetCorporationsCorporationIdOrdersHistory200Ok.html)
+
+## ESI safeguards
+
+- Every ESI request sends the versioned app name, your contact email, and a pinned compatibility date. Order-book and history requests fetch one item in one region. Inventory ranking uses ESI’s cached public reference prices instead of requesting an order book for each asset. [ESI best practices](https://developers.eveonline.com/docs/services/esi/best-practices/) · [Market order rate limit](https://developers.eveonline.com/blog/market-orders-rate-limit-rolls-out-on-february-24-2026)
+- The persistent cache honors `Expires` and revalidates with `If-None-Match` when eligible. Each result includes timestamps. Multi-page reads check `Last-Modified`, page counts, and duplicate IDs before returning a snapshot. [ESI cache guidance](https://developers.eveonline.com/docs/services/esi/best-practices/)
+- Requests are paced and serialized across local clients. The server pauses on low budgets, `420`, `429`, and upstream failures, honoring `Retry-After` and CCP’s error reset. If ESI indicates an access ban, the app pauses upstream requests and directs you to CCP support. [ESI rate limiting](https://developers.eveonline.com/docs/services/esi/rate-limiting/) · [ESI access](https://developers.eveonline.com/docs/services/esi/overview/)
+
+Run `npm test` for offline tests of the MCP tools, cache, limits, and SSO token handling.

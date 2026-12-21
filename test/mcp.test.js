@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { characterScopes, corporationScopes, time } from '../src/config.js';
+import { State } from '../src/state.js';
+
+test('discovers and invokes all tools over the real stdio MCP transport', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'eve-mcp-stdio-'));
+  const state = new State(directory);
+  const clientId = 'mcp-test-client';
+  state.set('character', {
+    id: '123', name: 'Market Pilot', clientId,
+    accessToken: 'simulated-esi-token', refreshToken: 'simulated-refresh-token', exp: Date.now() + time.hour,
+    scopes: [...characterScopes, ...corporationScopes],
+  });
+  state.close();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  const tool = (name, args) => ({ method: 'tools/call', params: { name, arguments: args } });
+  const requests = [
+    { method: 'initialize', params: {
+      protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'eve-mcp-test', version: '1.0.0' },
+    } },
+    { method: 'notifications/initialized' }, { method: 'tools/list' },
+    tool('eve_resolve_name', { name: 'Tritanium' }),
+    tool('eve_market_book', { type_id: 34, location_id: '60003760' }),
+    tool('eve_market_history', { type_id: 34 }),
+    tool('eve_character_orders', {}),
+    tool('eve_review_order', { order_id: '87654' }),
+    tool('eve_market_book', { type_id: -1 }),
+    tool('eve_character_skills', { trade_only: true }),
+    tool('eve_character_assets', { location_id: '60003760', rank_by_reference_value: true }),
+    tool('eve_value_inventory_item', { type_id: 34, region_id: 10000002, location_id: '60003760' }),
+    tool('eve_value_inventory_item', { type_id: 34, region_id: 10000002, location_id: '60003760', quantity: 101 }),
+    tool('eve_wallet_balance', {}),
+    tool('eve_wallet_transactions', { side: 'sell' }),
+    tool('eve_wallet_journal', { ref_type: 'transaction_tax' }),
+    tool('eve_trading_portfolio', {}),
+    tool('eve_trade_profitability', { buy_price: 50, sell_price: 100, quantity: 200, sales_tax_percent: 5, buy_mode: 'immediate', sell_broker_percent: 2 }),
+    tool('eve_list_characters', {}),
+    tool('eve_character_standings', { station: 'Jita' }),
+    tool('eve_compare_markets', { type_id: 34, stations: ['Jita', 'Amarr'] }),
+    tool('eve_item_info', { type_id: 34 }),
+    tool('eve_route', { origin_id: 30000142, destination_id: 30002187 }),
+    tool('eve_system_activity', { system_id: 30000142 }),
+    tool('eve_skill_queue', { all_characters: true }),
+    tool('eve_scan_market', { station: 'Jita', history_days: 1, limit: 3 }),
+    tool('eve_market_book', { type_ids: [34], location_ids: ['60003760'] }),
+    tool('eve_wallet_balance', { wallet_division: 2 }),
+    tool('eve_wallet_transactions', { wallet_division: 2, side: 'sell' }),
+    tool('eve_trading_portfolio', { wallet_division: 2 }),
+    tool('eve_character_orders', { wallet_division: 2 }),
+  ];
+  const input = join(directory, 'rpc.in');
+  const output = join(directory, 'rpc.out');
+  const messages = requests.map((request, id) => JSON.stringify({
+    jsonrpc: '2.0', id: request.method.startsWith('notifications/') ? undefined : id,
+    ...request,
+  }));
+  writeFileSync(input, `${messages.join('\n')}\n`);
+  const stdin = openSync(input, 'r');
+  const stdout = openSync(output, 'w');
+  try {
+    const child = spawnSync(process.execPath, [
+      '--import', fileURLToPath(new URL('./mock-upstream.js', import.meta.url)),
+      fileURLToPath(new URL('../src/index.js', import.meta.url)),
+    ], {
+      env: { ...process.env, EVE_ESI_CONTACT: 'test@example.org', EVE_STATE_DIR: directory, EVE_CLIENT_ID: clientId, EVE_CORPORATION_WALLET_DIVISION: '' },
+      stdio: [stdin, stdout, 'inherit'], timeout: 30_000,
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0);
+  } finally {
+    closeSync(stdin);
+    closeSync(stdout);
+  }
+  const lines = readFileSync(output, 'utf8').trim().split('\n');
+  const replies = new Map(lines.map((line) => {
+    const reply = JSON.parse(line);
+    return [reply.id, reply];
+  }));
+  assert.equal(replies.get(0)?.result?.serverInfo?.name, 'eve-market-mcp');
+  const { tools } = replies.get(2).result;
+  assert.equal(tools.length, 21);
+  assert.ok(tools.every(({ annotations }) => annotations.readOnlyHint));
+
+  function resultAt(id) {
+    const { result } = replies.get(id);
+    assert.equal(result.isError, undefined, result.content[0]?.text);
+    assert.doesNotMatch(JSON.stringify(result), /simulated-(?:esi|refresh)-token/);
+    return result.structuredContent;
+  }
+
+  const lookup = resultAt(3);
+  assert.equal(lookup.inventory_types[0].id, 34);
+  const book = resultAt(4);
+  assert.equal(book.gross_spread_isk, 0.5);
+  assert.equal(book.sell_order_count, 2);
+  assert.equal(book.bids[0].order_id, '87655');
+  const history = resultAt(5);
+  assert.equal(history.total_units, 200);
+  assert.equal(history.volume_weighted_price_isk, 4.7);
+  const orders = resultAt(6);
+  assert.equal(orders.character.name, 'Market Pilot');
+  assert.equal(orders.orders[0].volume_filled_or_removed, 50);
+  const review = resultAt(7);
+  assert.equal(review.order_and_price_match_market, true);
+  assert.equal(review.best_competing_order.order_id, '87656');
+  assert.equal(review.units_on_better_priced_orders, 400);
+  assert.equal(review.next_competitive_price_isk, 4.49);
+  assert.equal(review.estimated_relisting_fee_isk, 100);
+  const invalid = replies.get(8).result;
+  assert.equal(invalid.isError, true);
+  const skills = resultAt(9);
+  assert.equal(skills.fees_at_neutral_standings.sales_tax_percent, 4.2);
+  assert.equal(skills.fees_at_neutral_standings.npc_broker_fee_percent, 2.1);
+  assert.equal(skills.fees_at_neutral_standings.relist_discount_percent, 62);
+  assert.deepEqual({ used: skills.market_order_slots.used, maximum: skills.market_order_slots.maximum }, { used: 1, maximum: 5 });
+  const assets = resultAt(10);
+  assert.equal(assets.inventory[0].name, 'Tritanium');
+  assert.equal(assets.inventory[0].total_quantity, 300);
+  assert.equal(assets.inventory[0].packaged_in_hangar, 100);
+  assert.equal(assets.inventory[0].reference_packaged_hangar_value_isk, 470);
+  assert.equal(assets.inventory[1].singleton_quantity, 1);
+  const sale = resultAt(11);
+  assert.equal(sale.sell_to_visible_bids.quantity_covered, 100);
+  assert.equal(sale.sell_to_visible_bids.gross_isk, 375);
+  assert.equal(sale.sell_to_visible_bids.net_isk, 359.25);
+  assert.equal(sale.list_at_best_visible_ask.broker_fee_isk, 100);
+  assert.equal(sale.list_at_best_visible_ask.net_isk, 331.1);
+  assert.match(replies.get(12).result.content[0].text, /100 packaged units/);
+  assert.equal(resultAt(13).available_isk, 1234567.89);
+  assert.deepEqual(resultAt(14).transactions.map((entry) => entry.transaction_id), ['2000']);
+  assert.equal(resultAt(15).journal[0].context_id, '3000');
+  const portfolio = resultAt(16);
+  assert.equal(portfolio.realized.realized_profit_on_matched_units_isk, 36);
+  assert.equal(portfolio.realized.fees_and_escrow_in_period.identified_relisting_fees_isk, 100);
+  assert.equal(portfolio.inventory.positions[0].fifo_cost_isk, 300);
+  assert.equal(portfolio.inventory.positions[0].unrealized_on_matched_units_isk, 170);
+  assert.equal(portfolio.order_changes.terminal_state_counts.cancelled, 1);
+  assert.equal(resultAt(17).net_profit_isk, 8600);
+  assert.equal(resultAt(18).characters[0].active, true);
+  assert.equal(resultAt(19).station_inputs.faction_id, 500001);
+  assert.equal(resultAt(20).markets.length, 2);
+  assert.equal(resultAt(21).category_name, 'Material');
+  assert.equal(resultAt(22).jumps, 1);
+  assert.equal(resultAt(23).kills.pod_kills, 2);
+  assert.equal(resultAt(24).queues[0].queue[0].skill_id, 3443);
+  const scan = resultAt(25);
+  assert.equal(scan.items[0].type_id, 35);
+  assert.equal(scan.items[0].suggested_quantity, 500);
+  assert.ok(scan.items[0].net_roi > 0);
+  assert.equal(resultAt(26).books[0].type_id, 34);
+  assert.equal(resultAt(27).available_isk, 2500000);
+  assert.equal(resultAt(27).wallet.division, 2);
+  assert.deepEqual(resultAt(28).transactions.map((entry) => entry.transaction_id), ['7000']);
+  const corporate = resultAt(29);
+  assert.equal(corporate.wallet.mode, 'corporation');
+  assert.equal(corporate.wallet.corporation_id, 90000001);
+  assert.equal(corporate.realized.realized_profit_on_matched_units_isk, 56);
+  assert.equal(corporate.inventory.positions[0].fifo_cost_isk, 160);
+  assert.equal(corporate.inventory.positions[0].unknown_basis_quantity, 20);
+  assert.equal(corporate.order_changes.terminal_state_counts.cancelled, 1);
+  assert.equal(corporate.order_changes.terminal_state_counts.expired, undefined);
+  assert.deepEqual(resultAt(30).orders.map((order) => order.order_id), ['87656']);
+
+  const reopened = new State(directory);
+  try {
+    assert.equal(reopened.history(`${clientId}:123`, 'transaction').length, 2);
+    assert.equal(reopened.history(`${clientId}:123`, 'journal').length, 2);
+    assert.equal(reopened.history(`${clientId}:corporation:90000001:2`, 'transaction').length, 2);
+    assert.equal(reopened.history(`${clientId}:corporation:90000001:2`, 'journal').length, 1);
+  } finally {
+    reopened.close();
+  }
+});

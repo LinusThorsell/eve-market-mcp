@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { compatibilityDate, time } from '../src/config.js';
+import { Esi } from '../src/esi.js';
+import { State } from '../src/state.js';
+
+const start = Date.parse('2026-12-21T12:00:00Z');
+const contact = 'eve-market-mcp/test (test@example.org)';
+
+function fixture(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const directory = mkdtempSync(join(tmpdir(), 'eve-mcp-esi-'));
+  const state = new State(directory);
+  const peer = new State(directory);
+  t.after(() => {
+    state.close();
+    peer.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return { state, peer, directory };
+}
+
+test('shares fresh results across clients and sends only a conditional fetch after Expires', async (t) => {
+  const { state, peer } = fixture(t);
+  const options = { fallback: 5 * time.minute };
+  let requests = 0;
+  const fetcher = async (url, request) => {
+    requests += 1;
+    assert.equal(url.origin, 'https://esi.evetech.net');
+    assert.equal(request.headers['User-Agent'], contact);
+    assert.equal(request.headers['X-Compatibility-Date'], compatibilityDate);
+    assert.equal(request.headers.Authorization, undefined);
+    if (requests === 1) {
+      assert.equal(request.headers['If-None-Match'], undefined);
+      return new Response('[{"order_id":9007199254740993}]', { headers: {
+        Expires: new Date(start + 5 * time.minute).toUTCString(),
+        'Last-Modified': new Date(start).toUTCString(), ETag: '"first"',
+      } });
+    }
+    assert.equal(request.headers['If-None-Match'], '"first"');
+    return new Response(null, { status: 304, headers: { Expires: new Date(start + 10 * time.minute).toUTCString() } });
+  };
+  const a = new Esi({ userAgent: contact }, state, null, fetcher);
+  const b = new Esi({ userAgent: contact }, peer, null, fetcher);
+  const read = (client) => client.array('/markets/10000002/orders/', { type_id: 34 }, options);
+  const [first, second] = await Promise.all([read(a), read(b)]);
+  assert.deepEqual(first, second);
+  assert.equal(first.data[0].order_id, '9007199254740993');
+  t.mock.timers.tick(5 * time.minute - 1);
+  await read(b);
+  assert.equal(requests, 1);
+  t.mock.timers.tick(1);
+  const next = await read(b);
+  assert.deepEqual(next.data, first.data);
+  assert.equal(next.freshness.last_modified, first.freshness.last_modified);
+  assert.equal(next.freshness.next_check_at, new Date(start + 10 * time.minute).toISOString());
+  assert.equal(requests, 2);
+});
+
+test('persists 429 and low error budget cooldowns across clients and serves fresh cached results', async (t) => {
+  const { state, peer } = fixture(t);
+  const codes = [200, 429, 200, 420, 200];
+  const fetcher = async () => {
+    const status = codes.shift();
+    t.mock.timers.tick(time.second);
+    const headers = status === 429 ? { 'Retry-After': '77' } : {};
+    if (status === 420) Object.assign(headers, { 'X-ESI-Error-Limit-Remain': '0', 'X-ESI-Error-Limit-Reset': '40' });
+    return new Response('[]', { status, headers });
+  };
+  const a = new Esi({ userAgent: contact }, state, null, fetcher);
+  const b = new Esi({ userAgent: contact }, peer, null, fetcher);
+  const read = (client, type_id) => client.array('/markets/10000002/orders/', { type_id }, { fallback: 5 * time.minute });
+  await read(a, 34);
+  await assert.rejects(() => read(a, 35), /rate limited/);
+  t.mock.timers.tick(76 * time.second);
+  await read(b, 34);
+  await assert.rejects(() => read(b, 35), /rate limited/);
+  assert.equal(codes.length, 3);
+  t.mock.timers.tick(time.second);
+  await read(b, 35);
+  await assert.rejects(() => read(a, 36), /error budget/);
+  t.mock.timers.tick(40 * time.second);
+  await assert.rejects(() => read(b, 36), /error budget/);
+  assert.equal(codes.length, 1);
+  t.mock.timers.tick(time.second);
+  await read(b, 36);
+  assert.equal(codes.length, 0);
+});
+
+test('stops proactively on a low bucket without trying the next ESI route', async (t) => {
+  const { state } = fixture(t);
+  let requests = 0;
+  const esi = new Esi({ userAgent: contact }, state, null, async () => {
+    requests += 1;
+    return new Response('[]', { headers: { 'X-Ratelimit-Limit': '12000/15m', 'X-Ratelimit-Remaining': '15' } });
+  });
+  await esi.array('/markets/10000002/orders/', { type_id: 34 }, { fallback: time.minute });
+  await assert.rejects(() => esi.array('/markets/10000002/history/', { type_id: 34 }, { fallback: time.day }), /request budget/);
+  assert.equal(requests, 1);
+});
+
+test('preserves a CCP ban response across a fresh server start', async (t) => {
+  const { directory, state } = fixture(t);
+  let requests = 0;
+  const fetcher = async () => {
+    requests += 1;
+    return Response.json({ error: 'Contact support.eveonline.com' }, { status: 403 });
+  };
+  const config = { userAgent: contact };
+  const read = (client) => client.array('/markets/10000002/orders/', { type_id: 34 }, { fallback: time.minute });
+  await assert.rejects(() => read(new Esi(config, state, null, fetcher)), /contact EVE Support/);
+  t.mock.timers.tick(time.day);
+  const restarted = new State(directory);
+  try {
+    await assert.rejects(() => read(new Esi(config, restarted, null, fetcher)), /contact EVE Support/);
+  } finally {
+    restarted.close();
+  }
+  assert.equal(requests, 1);
+});
+
+test('discards mixed-generation pages and reuses their individual caches', async (t) => {
+  const { state } = fixture(t);
+  const pages = [];
+  const esi = new Esi({ userAgent: contact }, state, null, async (url) => {
+    const page = Number(url.searchParams.get('page'));
+    pages.push(page);
+    t.mock.timers.tick(time.second);
+    return new Response(JSON.stringify([{ order_id: page }]), { headers: {
+      'X-Pages': '3', 'Last-Modified': new Date(start + page * time.second).toUTCString(),
+    } });
+  });
+  const read = () => esi.array('/markets/10000002/orders/', { type_id: 34 }, { fallback: time.minute, paginated: true });
+  await assert.rejects(read, /different snapshots/);
+  await assert.rejects(read, /different snapshots/);
+  assert.deepEqual(pages, [1, 2]);
+});
+
+test('clearing private data preserves the existing ESI cache expiry without storing the orders', async (t) => {
+  const { state } = fixture(t);
+  const sso = { session: () => ({ id: '123' }), access: () => 'verified-token' };
+  let requests = 0;
+  const esi = new Esi({ userAgent: contact, clientId: 'test-client' }, state, sso, async (url, request) => {
+    requests += 1;
+    assert.equal(request.headers.Authorization, 'Bearer verified-token');
+    return new Response('[{"order_id":1234}]');
+  });
+  const read = () => esi.array('/characters/123/orders/', {}, { fallback: time.minute, characterId: '123' });
+  await read();
+  state.clearCharacter();
+  assert.equal(state.get(`private:test-client:123:${compatibilityDate}:/characters/123/orders/`).body, undefined);
+  await assert.rejects(read, /local order data was cleared/);
+  assert.equal(requests, 1);
+  t.mock.timers.tick(time.minute);
+  assert.equal((await read()).data[0].order_id, '1234');
+  assert.equal(requests, 2);
+});
