@@ -4,13 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { time, UserError } from '../src/config.js';
+import { compact } from '../src/detail.js';
 import { Market } from '../src/market.js';
 import { Metrics } from '../src/metrics.js';
 import { classifyReview } from '../src/portfolio.js';
 import { opportunityScenarios, Scanner } from '../src/scanner.js';
 import { State } from '../src/state.js';
 import { allocateCandidates, TradingWorkflow } from '../src/trading-workflow.js';
-import { reconcileScope, tradingProfiles } from '../src/trading-scope.js';
+import { profileCash, reconcileScope, tradingProfiles } from '../src/trading-scope.js';
 
 const region = 10000002;
 const venue = { location_id: '60003760', system_id: 30000142, region_id: region };
@@ -97,6 +98,40 @@ test('historical ranking rejects inflated asks, thin history and volatility on t
     samples.push(performance.now() - at);
   }
   if (process.env.EVE_MCP_REPORT) console.log({ warm_scanner_p95_ms: Math.max(...samples).toFixed(2), warm_samples: samples.length });
+});
+
+test('eight opportunities fit a compact page and independently paged anomalies survive newer snapshots', async (t) => {
+  const { state, directory, freshness, base } = fixture(t);
+  const supported = Array.from({ length: 10 }, (_, i) => 200 + i);
+  const anomalies = Array.from({ length: 11 }, (_, i) => 500 + i);
+  const book = { snapshot_id: 'summary-generation', freshness, data: [
+    ...supported.flatMap((id) => pair(id, 900, 2000)),
+    ...anomalies.flatMap((id) => pair(id, 35390, 96890)),
+  ] };
+  const scanner = base(state, { book });
+  for (const id of supported) scanner.index.record(region, id, { daily: stable(1750), freshness });
+  for (const id of anomalies) scanner.index.record(region, id, { daily: blast, freshness });
+  const page = await scanner.scan({ limit: 8, min_net_roi: .12, watchlist_limit: 5 });
+  const summary = compact('scan', page, 'summary');
+  const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
+  assert.equal(page.items.length, 8);
+  assert.equal(summary.items.length, page.items.length);
+  assert.equal(summary.items[0].net_profit_isk, page.items[0].net_profit_isk);
+  assert.ok(page.items[0].fill_evidence.acquisition_fill_penalty < 1);
+  assert.ok(page.items[0].warnings.includes('low_bid_relative_to_regional_trades'));
+  assert.equal(page.watchlist_total, 11);
+  assert.equal(summary.next_watchlist_cursor, page.next_watchlist_cursor);
+  assert.ok(bytes(summary) < 15_000);
+  const reopened = new State(directory);
+  try {
+    const later = base(reopened, { book: { ...book, snapshot_id: 'later-generation', data: [] } });
+    const watch = await later.scan({ watchlist_cursor: page.next_watchlist_cursor, watchlist_limit: 6 });
+    assert.equal(watch.snapshot_id, page.snapshot_id);
+    assert.equal(watch.items.length, 0);
+    assert.equal(watch.next_watchlist_cursor, null);
+    assert.equal(new Set([...page.watchlist, ...watch.watchlist].map(({ type_id }) => type_id)).size, 11);
+  } finally { reopened.close(); }
+  if (process.env.EVE_MCP_REPORT) console.log({ scan_standard_bytes: bytes(page), scan_summary_bytes: bytes(summary) });
 });
 
 test('ranking cursors pin results across a new snapshot, index updates and a database reopen', async (t) => {
@@ -191,6 +226,13 @@ test('budget plans resize orders to share cash, reserve sell fees and enforce ob
   assert.ok(plan.future_listing_fee_reserve_isk > 0);
   assert.ok(plan.remaining_cash_isk >= 2_000_000);
   assert.equal(plan.total_committed_isk, plan.initial_cash_required_isk + plan.future_listing_fee_reserve_isk);
+  for (const row of plan.selected) {
+    const base = row.scenario_prices_and_profit.base;
+    assert.equal(base.net_roi_on_initial_capital, base.net_profit_isk / row.initial_cash_isk);
+    assert.equal(base.net_roi_on_reserved_capital, base.net_profit_isk / row.total_committed_isk);
+    assert.ok(base.net_roi_on_initial_capital > base.net_roi_on_committed_capital);
+    assert.ok(base.net_roi_on_committed_capital > base.net_roi_on_reserved_capital);
+  }
 });
 
 test('brief returns cash and its other sections when a portfolio dependency fails', async () => {
@@ -207,11 +249,34 @@ test('brief returns cash and its other sections when a portfolio dependency fail
   assert.equal(brief.available_cash_isk, 10);
   assert.equal(brief.order_slots.available, 4);
   assert.equal(brief.portfolio, null);
-  assert.deepEqual(brief.warnings.map(({ section, code }) => [section, code]), [['portfolio', 'ESI_BACKOFF']]);
+  assert.deepEqual(brief.warnings.map(({ section, code }) => [section, code]),
+    [['portfolio', 'ESI_BACKOFF'], ['opportunities', 'ENRICHING_INDEX']]);
   assert.equal(brief.opportunities.status, 'enriching_index');
   assert.deepEqual(brief.opportunities.items, []);
   assert.equal(brief.opportunities.watchlist[0].type_id, 54779);
   assert.ok(brief.partial);
+});
+
+test('brief withdraws recommendations whose validation expires while waiting for portfolio data', async (t) => {
+  const start = Date.parse('2026-04-04T12:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const wallet = {
+    account: async () => ({ id: '123' }), accountBalance: async () => ({ available_isk: 10 }),
+    list: async () => ({ transactions: [] }),
+  };
+  const portfolio = { summarize: async () => {
+    await Promise.resolve();
+    t.mock.timers.tick(2 * time.second);
+    throw new UserError('Delayed portfolio.', { code: 'ESI_UPSTREAM' });
+  } };
+  const workflow = new TradingWorkflow(portfolio, {}, wallet, { skills: async () => ({ market_order_slots: { available: 4 } }) });
+  workflow.allocate = async () => ({ status: 'validated', selected: [{ type_id: 35 }],
+    recommendation_expires_at: iso(start + time.second) });
+  const brief = await workflow.brief({ include_order_review: false });
+  assert.equal(brief.available_cash_isk, 10);
+  assert.equal(brief.opportunities.status, 'stale_validation');
+  assert.deepEqual(brief.opportunities.items, []);
+  assert.ok(brief.warnings.some(({ code }) => code === 'STALE_VALIDATION'));
 });
 
 test('named scopes deduplicate executions, share FIFO only by policy, and keep funding and unknown costs distinct', () => {
@@ -241,4 +306,10 @@ test('named scopes deduplicate executions, share FIFO only by policy, and keep f
   assert.equal(unified.capital.explicit_external_contributions_isk, 10000);
   const disjoint = reconcileScope([personal, corp], { ...profile, shared_fifo: false }, date(0));
   assert.equal(disjoint.realized.gross_realized_profit_isk, 600);
+  const balances = [{ balance_isk: 500, coverage: { wallet_freshness: { last_modified: date(2) } } },
+    { balance_isk: 1500, coverage: { wallet_freshness: { last_modified: date(4) } } }];
+  assert.equal(profileCash(balances, true, []).combined_available_cash_isk, 2000);
+  const overlap = profileCash(balances, true, [{ date: date(3), classification: 'internal_transfer' }]);
+  assert.equal(overlap.combined_available_cash_isk, null);
+  assert.equal(overlap.cash_aggregation.status, 'unresolved_transfer_between_balance_snapshots');
 });

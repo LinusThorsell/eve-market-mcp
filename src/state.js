@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, lstatSync, mkdirSync, openSync } from 'node:fs';
+import { closeSync, constants, lstatSync, mkdirSync, openSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -31,6 +31,7 @@ function openDatabase(directory, name, synchronous) {
 export class State {
   constructor(directory, metrics) {
     this.metrics = metrics;
+    this.directory = directory;
     mkdirSync(directory, { mode: 0o700, recursive: true });
     const dir = lstatSync(directory);
     if (!dir.isDirectory() || (dir.mode & 0o077) || dir.uid !== process.getuid()) {
@@ -42,7 +43,7 @@ export class State {
       CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS request_queue (
         id INTEGER PRIMARY KEY AUTOINCREMENT, request_key TEXT NOT NULL, background INTEGER NOT NULL,
-        history INTEGER NOT NULL, expires INTEGER NOT NULL, regional INTEGER NOT NULL DEFAULT 0
+        history INTEGER NOT NULL, expires INTEGER NOT NULL, regional INTEGER NOT NULL DEFAULT 0, queued_at INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS request_permit (
         id INTEGER PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, background INTEGER NOT NULL, expires INTEGER NOT NULL
@@ -68,6 +69,13 @@ export class State {
         }
       }, this.cacheDb);
     }
+    if (!this.cacheDb.prepare("SELECT 1 FROM pragma_table_info('request_queue') WHERE name = 'queued_at'").get()) {
+      this.transaction(() => {
+        if (!this.cacheDb.prepare("SELECT 1 FROM pragma_table_info('request_queue') WHERE name = 'queued_at'").get()) {
+          this.cacheDb.exec('ALTER TABLE request_queue ADD COLUMN queued_at INTEGER NOT NULL DEFAULT 0');
+        }
+      }, this.cacheDb);
+    }
     this.db.exec(`
       PRAGMA secure_delete = ON;
       CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL);
@@ -84,6 +92,8 @@ export class State {
         observed_at TEXT NOT NULL, value TEXT NOT NULL, UNIQUE (owner, event_id)
       );
       CREATE INDEX IF NOT EXISTS trading_events_owner_sequence ON trading_event_stream(owner, sequence);
+      CREATE TABLE IF NOT EXISTS operations_log (at INTEGER NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS operations_log_at ON operations_log(at);
     `);
     for (const db of [this.db, this.cacheDb]) {
       db.prepare('DELETE FROM state WHERE expires > 0 AND expires < ?').run(Date.now() - 30 * time.day);
@@ -153,8 +163,8 @@ export class State {
   }
 
   enqueueEsi(key, background, history, expires, regional = false) {
-    return this.cacheDb.prepare('INSERT INTO request_queue (request_key, background, history, expires, regional) VALUES (?, ?, ?, ?, ?)')
-      .run(key, Number(background), Number(history), expires, Number(regional)).lastInsertRowid;
+    return this.cacheDb.prepare('INSERT INTO request_queue (request_key, background, history, expires, regional, queued_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(key, Number(background), Number(history), expires, Number(regional), Date.now()).lastInsertRowid;
   }
 
   promoteEsi(id) {
@@ -207,10 +217,32 @@ export class State {
       FROM ${table} WHERE expires > ?`).get(now);
     const waiting = counts('request_queue');
     const active = counts('request_permit');
+    const oldest = this.cacheDb.prepare('SELECT min(queued_at) AS time FROM request_queue WHERE queued_at > 0 AND expires > ?').get(now).time;
     return { foreground: waiting.foreground ?? 0, background: waiting.background ?? 0,
       in_flight_foreground: active.foreground ?? 0, in_flight_background: active.background ?? 0,
       max_in_flight: esiConcurrency, max_in_flight_background: backgroundConcurrency,
-      waiting_regional: this.cacheDb.prepare('SELECT COUNT(*) AS count FROM request_queue WHERE regional = 1 AND expires > ?').get(now).count };
+      waiting_regional: this.cacheDb.prepare('SELECT COUNT(*) AS count FROM request_queue WHERE regional = 1 AND expires > ?').get(now).count,
+      oldest_queued_at: oldest === null ? null : new Date(oldest).toISOString() };
+  }
+
+  recordOperation(kind, value, at = Date.now()) {
+    this.db.prepare('INSERT INTO operations_log VALUES (?, ?, ?)').run(at, kind, JSON.stringify(value));
+  }
+
+  operationsSince(since) {
+    return this.db.prepare('SELECT at, kind, value FROM operations_log WHERE at >= ? ORDER BY at')
+      .all(since).map((row) => ({ ...row, value: JSON.parse(row.value) }));
+  }
+
+  latestOperationBefore(kind, before) {
+    const row = this.db.prepare('SELECT at, value FROM operations_log WHERE kind = ? AND at < ? ORDER BY at DESC LIMIT 1')
+      .get(kind, before);
+    return row && { at: row.at, ...JSON.parse(row.value) };
+  }
+
+  databaseSizes() {
+    return Object.fromEntries(['state.sqlite', 'public-cache.sqlite'].map((file) => [file,
+      ['', '-wal', '-journal'].reduce((sum, suffix) => sum + (statSync(join(this.directory, file + suffix), { throwIfNoEntry: false })?.size ?? 0), 0)]));
   }
 
   regionalActive(now = Date.now()) {
@@ -335,9 +367,11 @@ export class State {
     return this.cacheDb.prepare(`SELECT count(*) AS eligible, count(h.type_id) AS examined,
       count(*) FILTER(WHERE h.status = 'available' AND h.fresh_until > ?) AS fresh,
       count(*) FILTER(WHERE h.status = 'available' AND h.fresh_until <= ?) AS stale,
-      count(*) FILTER(WHERE h.status IN ('empty','missing')) AS no_usable_history
+      count(*) FILTER(WHERE h.status IN ('empty','missing')) AS no_usable_history,
+      count(*) FILTER(WHERE h.expires IS NULL OR h.expires <= ?) AS due,
+      min(h.expires) FILTER(WHERE h.expires <= ?) AS oldest_overdue
       FROM market_history_universe u LEFT JOIN market_history_index h ON u.region_id = h.region_id AND u.type_id = h.type_id
-      WHERE u.region_id = ?`).get(now, now, region);
+      WHERE u.region_id = ?`).get(now, now, now, now, region);
   }
 
   marketIndexLease(region, job, now) {

@@ -33,6 +33,9 @@ globalThis.fetch = async (url, options) => {
     return data ? Response.json(data, { headers: { 'Cache-Control': 'max-age=3600' } }) : new Response(null, { status: 404 });
   }
   assert.equal(url.origin, 'https://esi.evetech.net');
+  if (url.pathname === '/markets/10000002/history/' && url.searchParams.get('type_id') === '34567') {
+    return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+  }
   if (url.pathname === '/universe/ids/') {
     assert.equal(options.method, 'POST');
     assert.deepEqual(JSON.parse(options.body), ['Tritanium']);

@@ -1,5 +1,6 @@
 import { assetsScope, corporationOrdersScope, corporationWalletScope, scope, skillsScope, time, UserError, walletScope } from './config.js';
 import { backgroundRequests } from './esi.js';
+import { recordTask } from './operations.js';
 
 export class TradeTracking {
   constructor(wallet, market, store, portfolio, profiles = {}) {
@@ -20,7 +21,10 @@ export class TradeTracking {
 
   async capture() {
     const status = { started_at: new Date().toISOString(), completed_wallets: 0, failed_wallets: 0, state: 'running' };
-    const save = () => this.store.set('trade-tracking:status', status, Date.now() + time.day);
+    const save = () => {
+      status.last_progress_at = new Date().toISOString();
+      this.store.set('trade-tracking:status', status, Date.now() + time.day);
+    };
     save();
     for (const saved of this.wallet.sso.characters()) {
       const wallets = [];
@@ -54,7 +58,7 @@ export class TradeTracking {
                 regions.get(order.region_id).add(order.type_id);
               }
               for (const [region, types] of regions) {
-                this.store.prioritizeMarketHistory(region, [...types], 3);
+                this.store.prioritizeMarketHistory(region, [...types], 4);
                 this.market.intelligence.start(region, [...types].map((type_id) => ({ type_id })), this.market.bulkCached(region)?.snapshot_id ?? null);
               }
             }
@@ -63,6 +67,10 @@ export class TradeTracking {
             const input = { character_id: saved.id, wallet, wallet_division: account.wallet_division };
             const observations = await Promise.allSettled([this.portfolio.summarize({ ...input, history_pages: 1, limit: 4 }),
               this.portfolio.reviewOrders({ ...input, limit: 4, include_profitability: false })]);
+            const holdings = observations[0].value?.inventory?.positions ?? [];
+            if (this.market.regional?.scheduledRegions?.includes(10000002)) {
+              this.store.prioritizeMarketHistory(10000002, holdings.map(({ type_id }) => type_id), 4);
+            }
             if (observations.some((result) => result.status === 'rejected')) status.observation_failures = (status.observation_failures ?? 0) + 1;
           }
           status.completed_wallets++;
@@ -77,5 +85,10 @@ export class TradeTracking {
     status.state = 'complete';
     status.completed_at = new Date().toISOString();
     save();
+    recordTask(this.store, 'trading', Date.parse(status.started_at), {
+      outcome: status.failed_wallets || status.observation_failures ? 'failure' : 'success',
+      ...(status.failed_wallets || status.observation_failures ? { error_code: 'TRADING_SYNC_PARTIAL' } : {}),
+      completed_wallets: status.completed_wallets, failed_wallets: status.failed_wallets, observation_failures: status.observation_failures ?? 0,
+    });
   }
 }

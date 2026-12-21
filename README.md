@@ -213,11 +213,11 @@ Bulk order review pages through order IDs before sorting each page by price comp
 
 ## Trading intelligence
 
-Start with `eve_trading_brief` for a daily summary. Use the order IDs with `eve_review_order` for individual economics, `eve_scan_market` for ranked candidates, and `eve_allocate_trading_budget` to fit several ideas into one cash and slot budget. Summary detail is available on the review, portfolio, positions and performance tools. Use `detail: "full"` for retained evidence. Prices and amounts use ISK, fee percentage arguments use percentage points, and ROI inputs use fractions.
+Start with `eve_trading_brief` for a daily summary. Use the order IDs with `eve_review_order` for individual economics, `eve_scan_market` for ranked candidates, and `eve_allocate_trading_budget` to fit several ideas into one cash and slot budget. Both recommendation tools support `detail: "summary"`. Prices and amounts use ISK, fee percentage arguments use percentage points, and ROI uses fractions. The existing `min_net_roi` filter uses acquisition capital. Returned ROI fields distinguish initial acquisition capital, total capital for that sale scenario, and the allocator’s actual reserve including the highest projected listing fee.
 
 The scanner ranks by the historical base case, using the lower of the regional median execution price and a competitive local sell price. It also reports pessimistic, optimistic and visible-depth liquidation scenarios. A listing plan reserves acquisition cost, the buy broker fee and the highest projected future sell broker fee. `holding_period_days` and `max_volume_participation` control conservative sizing against observed regional activity. Validation can size down further using visible eligible depth. The continuous index gives priority to held and actively traded products, reserves capacity for long-tail products and reports coverage of the specific scan universe. Use `next_cursor` with the same wallet to page the original ranking for 15 minutes.
 
-The scanner’s `watchlist` shows up to five otherwise eligible products whose proposed ask is more than 40% above the regional historical median, whose ask-based scenario is profitable, and which fail the base-case profitability or historical price-deviation filter. It shows the regional evidence, all three profit scenarios at the same quantity, and the reason for exclusion. Budget allocation uses the ranked `items` list.
+The scanner’s `watchlist` shows otherwise eligible products whose proposed ask is more than 40% above the regional historical median, whose ask-based scenario is profitable, and which fail the base-case profitability or historical price-deviation filter. It shows the regional evidence, profit scenarios and the reason for exclusion. Use `watchlist_limit` to request up to 25 entries (default five), or pass `next_watchlist_cursor` as `watchlist_cursor` to page the original anomalies for 15 minutes using the same wallet. Budget allocation uses the ranked `items` list.
 
 Named profiles are optional. Set `EVE_TRADING_ACCOUNTS` to a JSON object in your environment file to use `trading_account` with `eve_trading_brief` or `eve_trading_performance`. Find available profile names and scope through `eve_list_characters`. The performance tool returns the profile’s combined transaction ledger and fee coverage. Update the character ID and corporation divisions to match your setup.
 
@@ -229,7 +229,9 @@ By default each wallet has its own FIFO pool. Set `shared_fifo` when the selecte
 
 After updating the Docker deployment, open the MCP connection in ChatGPT Plugins, select **Refresh**, then start a new conversation and check `eve_health`. [ChatGPT metadata refresh](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata)
 
-See the [v0.7.0 release report](docs/v0.7.0-release.md) for tool metadata changes, persistence, reproducible benchmarks and release checks.
+For unattended checks, call `eve_health` with `{"soak_hours":12}` after a 12-hour window. Its report uses persisted task outcomes, request measurements and worker samples. Ordinary health calls show the heartbeat, worker state, task totals, queue and database size. The report also distinguishes a healthy wait for ESI’s next cache boundary from missing heartbeats or stale leases. Reading health and soak reports uses local data.
+
+See the [v0.7.1 release report](docs/v0.7.1-release.md) for stabilization changes, deployment and soak checks.
 
 ## ESI safeguards
 

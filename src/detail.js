@@ -1,6 +1,9 @@
 const pick = (row, keys) => row == null ? row : Object.fromEntries(keys.split(' ').filter((key) => key in row).map((key) => [key, row[key]]));
 const profit = (row) => pick(row, 'estimated_unrealized_profit_isk expected_after_tax_proceeds_isk net_profit_isk net_roi break_even_sell_price_isk');
 const liquidation = (row) => pick(row, 'status requested_quantity quantity_covered quantity_uncovered proceeds_after_tax_isk acquisition_cost_isk sunk_held_order_fees_isk profit_after_known_sunk_listing_fees_isk');
+const scenario = (row) => pick(row, 'sell_unit_price_isk net_profit_isk confidence');
+const risk = (row) => pick(row, 'purchase_fill_difficulty bid_to_regional_median_ratio visible_buy_orders visible_sell_orders immediate_liquidation_coverage');
+const sizing = (row) => pick(row, 'estimated_regional_units_per_day estimated_regional_participation holding_period_days binding_constraint reduced_for_uncertainty');
 
 function compactValuation(row, reference) {
   if (!row) return null;
@@ -44,6 +47,50 @@ export function compactReview(row) {
 
 export function compact(summaryType, data, detail) {
   if (detail !== 'summary') return data;
+  if (summaryType === 'scan') {
+    const { rows, freshness_catalog } = sharedFreshness((reference) => ({ items: data.items.map((row) => ({
+      ...pick(row, 'type_id name proposed_buy_isk proposed_sell_isk suggested_quantity maximum_total_committed_isk net_profit_isk net_roi_on_initial_capital net_roi_on_committed_capital ranking_score warnings validation_status unresolved_ranged_buy_orders'),
+      history_freshness_ref: reference(row.history_freshness),
+      sizing: sizing(row.sizing),
+      risk: risk(row.fill_evidence),
+      pessimistic_profit_isk: row.scenarios.pessimistic.net_profit_isk,
+      pessimistic_sell_isk: row.scenarios.pessimistic.sell_unit_price_isk,
+      base_sell_isk: row.scenarios.base.sell_unit_price_isk,
+      optimistic_profit_isk: row.scenarios.optimistic.net_profit_isk,
+      base_confidence: row.scenarios.base.confidence,
+      immediate_liquidation: pick(row.scenarios.immediate_liquidation, 'quantity_covered net_isk net_profit_if_fully_liquidated_isk'),
+    })), watchlist: (data.watchlist ?? []).map((row) => ({
+      ...pick(row, 'type_id name proposed_buy_isk proposed_sell_isk ask_deviation_percent historical_median_isk reason base_net_roi base_profit_isk pessimistic_profit_isk optimistic_profit_isk warnings'),
+      history_freshness_ref: reference(row.history_freshness),
+      signal: pick(row.signal, 'evidence_strength execution_price_change_3d_percent recent_to_baseline_volume_ratio recent_prices_support_ask'),
+    })) }));
+    const { rejected_examples, intelligence, collection, fees, ...page } = data;
+    return { ...page, ...rows, freshness_catalog,
+      fees: pick(fees, 'broker_percent sales_tax_percent broker_basis freshness standings_freshness'),
+      collection: pick(collection, 'status progress_percent snapshot_age_seconds snapshot_stale next_poll_at last_error'),
+      intelligence: pick(intelligence, 'universe next_poll_at paused_for_regional_collection'),
+    };
+  }
+  if (summaryType === 'allocation') {
+    const { selected, validations, intelligence, watchlist, ...totals } = data;
+    const selectedIds = new Set(selected.map(({ type_id }) => type_id));
+    const { rows, freshness_catalog } = sharedFreshness((reference) => validations.map((row) => ({
+      ...pick(row, selectedIds.has(row.type_id)
+        ? 'type_id validation_status validated_at price_changed eligible_bid_units local_ask_units unresolved_ranges'
+        : 'type_id name validation_status reason validated_at retry_at price_changed validated_buy_price_isk validated_sell_price_isk unresolved_ranges'),
+      freshness_ref: reference(row.freshness),
+    })));
+    return { ...totals, validations: rows, freshness_catalog, intelligence: pick(intelligence, 'universe next_poll_at'),
+      watchlist: watchlist?.map((row) => pick(row, 'type_id name ask_deviation_percent reason warnings')),
+      selected: selected.map((row) => ({
+        ...pick(row, 'type_id name quantity proposed_buy_isk initial_cash_isk future_listing_fee_reserve_isk total_committed_isk warnings order_slots_reserved ranking_score'),
+        sizing: sizing(row.sizing), risk: risk(row.fill_evidence),
+        base_return: pick(row.scenario_prices_and_profit.base, 'net_roi_on_initial_capital net_roi_on_committed_capital net_roi_on_reserved_capital'),
+        scenario_prices_and_profit: Object.fromEntries(Object.entries(row.scenario_prices_and_profit).map(([name, value]) => [name, scenario(value)])),
+        immediate_liquidation: pick(row.immediate_liquidation, 'quantity_covered net_isk net_profit_if_fully_liquidated_isk'),
+      })),
+    };
+  }
   if (summaryType === 'reviews') {
     const { rows, freshness_catalog } = sharedFreshness((reference) => data.reviews.map((row) => {
       const { market_freshness, market_history, ...review } = compactReview(row);

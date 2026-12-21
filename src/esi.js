@@ -61,11 +61,12 @@ export class Esi {
     this.rateBuckets = new Map();
   }
 
-  pause(until, reason) {
+  pause(until, reason, context = {}) {
     this.store.transaction(() => {
       const saved = this.store.get('guard:esi');
       if (saved && (saved.until === null || (until !== null && saved.until >= until))) return;
-      this.store.set('guard:esi', { until, reason }, until || 0);
+      this.store.set('guard:esi', { until, reason, context }, until || 0);
+      this.store.recordOperation('backoff', { until, reason, ...context });
     });
   }
 
@@ -74,7 +75,8 @@ export class Esi {
     if (pause?.until === null) throw new UserError(pause.reason, { code: 'ESI_ACCESS_REFUSED' });
     if (!allowCached && pause?.until > Date.now()) {
       throw new UserError(`${pause.reason} ESI requests resume after ${new Date(pause.until).toISOString()}.`,
-        { code: /^ESI returned HTTP 5/.test(pause.reason) ? 'ESI_UPSTREAM' : 'ESI_BACKOFF', retryAt: pause.until });
+        { code: /^ESI returned HTTP 5/.test(pause.reason) ? 'ESI_UPSTREAM' : 'ESI_BACKOFF', retryAt: pause.until,
+          context: { reason: pause.reason, ...pause.context } });
     }
   }
 
@@ -91,6 +93,8 @@ export class Esi {
       bucket_limit: bucket ? Number(bucket[1]) : null, bucket_group: headers.get('X-Ratelimit-Group'),
       tokens_used: integerHeader(headers, 'X-Ratelimit-Used'), observed_at: new Date(now).toISOString() };
     if (this.lastLimits.bucket_group && remaining !== null) this.rateBuckets.set(this.lastLimits.bucket_group, this.lastLimits);
+    this.metrics?.observeEsiLimits?.(this.lastLimits);
+    const context = { http_status: response.status, bucket_group: this.lastLimits.bucket_group };
     if (/^\/markets\/\d+\/orders\/$/.test(path ?? '') && remaining !== null
         && (now - (this.lastMarketBudgetWrite ?? 0) >= 10 * time.second || response.status === 429)) {
       this.lastMarketBudgetWrite = now;
@@ -100,23 +104,24 @@ export class Esi {
     if (response.status === 420 || (errors !== null && errors <= 16)) {
       this.metrics?.count('esi_error_budget_backoff');
       const delay = Math.max((errorReset ?? 60) * time.second + time.second, retry(0));
-      this.pause(now + delay, 'ESI’s error budget is low or exhausted.');
+      this.pause(now + delay, 'ESI’s error budget is low or exhausted.', context);
     }
     if (response.status === 429) {
       this.metrics?.count('esi_http_429');
-      this.pause(now + retry(bucket ? window : time.minute), 'ESI rate limited the app.');
+      this.pause(now + retry(bucket ? window : time.minute), 'ESI rate limited the app.', context);
     } else if (remaining !== null && remaining <= Math.max(40, Math.ceil(Number(bucket?.[1] || 0) * 0.02))) {
       this.metrics?.count('esi_token_budget_backoff');
-      this.pause(now + window, 'ESI’s request budget is low.');
+      this.pause(now + window, 'ESI’s request budget is low.', context);
     }
     if (response.status >= 500) {
       this.metrics?.count('esi_upstream_backoff');
-      this.pause(now + Math.max(time.minute, retry(time.minute)), `ESI returned HTTP ${response.status}.`);
+      this.pause(now + Math.max(time.minute, retry(time.minute)), `ESI returned HTTP ${response.status}.`, context);
     }
   }
 
   async read(path, query, { fallback, characterId, requiredScope, post, history = false, background = priority.getStore() === true,
-    regional = false, deadline, onTiming }) {
+    regional = false, deadline, onTiming, signal }) {
+    signal?.throwIfAborted();
     const url = new URL(path, origin);
     url.search = new URLSearchParams(query);
     const access = characterId ? `private:${this.config.clientId}:${characterId}` : 'public';
@@ -165,7 +170,7 @@ export class Esi {
     } else {
       flight = { background };
       flight.promise = this.request(url, key, cachedResponse, flight,
-        { fallback, characterId, requiredScope, post, history, authEpoch, regional, deadline, onTiming })
+        { fallback, characterId, requiredScope, post, history, authEpoch, regional, deadline, onTiming, signal })
         .finally(() => this.inflight.delete(flightKey));
       this.inflight.set(flightKey, flight);
     }
@@ -179,7 +184,7 @@ export class Esi {
     return result;
   }
 
-  async request(url, key, cachedResponse, flight, { fallback, characterId, requiredScope, post, history, authEpoch, regional, deadline, onTiming }) {
+  async request(url, key, cachedResponse, flight, { fallback, characterId, requiredScope, post, history, authEpoch, regional, deadline, onTiming, signal }) {
     const token = characterId ? await this.sso.access(characterId, requiredScope) : null;
     const queueStarted = performance.now();
     const wait = flight.background ? 30 * time.second : 12 * time.second;
@@ -189,6 +194,7 @@ export class Esi {
     let servedAt;
     try {
       while (true) {
+        signal?.throwIfAborted();
         const cached = cachedResponse();
         if (cached) {
           this.metrics?.count('esi_queue_cache_reuse');
@@ -233,18 +239,22 @@ export class Esi {
       };
       if (token) headers.Authorization = `Bearer ${token}`;
       if (cached?.etag && !post) headers['If-None-Match'] = cached.etag;
-      const options = { headers, signal: AbortSignal.timeout(7 * time.second), redirect: 'manual' };
+      const requestTimeout = AbortSignal.timeout(7 * time.second);
+      const options = { headers, signal: signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout, redirect: 'manual' };
       if (post) {
         options.method = 'POST';
         headers['Content-Type'] = 'application/json';
         options.body = JSON.stringify(post);
       }
       let response;
+      this.metrics?.count('esi_requests_sent');
+      this.metrics?.count(flight.background ? 'esi_background_requests_sent' : 'esi_foreground_requests_sent');
       const networkStarted = performance.now();
       servedAt = networkStarted;
       try {
         response = await this.fetcher(url, options);
       } catch {
+        signal?.throwIfAborted();
         const retryAt = Date.now() + time.minute;
         this.pause(retryAt, 'ESI could not be reached.');
         throw new UserError(`ESI could not be reached. Retry after ${new Date(retryAt).toISOString()}.`,
@@ -254,6 +264,7 @@ export class Esi {
       }
 
       this.observeLimits(response, url.pathname);
+      this.metrics?.count(`esi_http_${response.status}_responses`);
       const checked = Date.now();
       if (response.status !== 200 && !(response.status === 304 && cached)) {
         let body = '';

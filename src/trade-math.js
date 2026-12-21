@@ -23,10 +23,16 @@ export function profitability({ buy_price, sell_price, quantity = 1, sales_tax_p
   const breakEven = sellFactor <= 0 ? Infinity : sell_mode === 'listing'
     ? Math.max(capital / sellFactor, (capital + 100) / (1 - taxRate)) : capital / sellFactor;
   const maxBuy = buy_mode === 'listing' ? Math.min(costBudget / (1 + buyRate), costBudget - 100) : costBudget;
+  const acquisition = isk(capital);
+  const committed = isk(acquisition + isk(sellFee));
+  const profit = isk(net - capital);
   return {
-    quantity, capital_required_isk: isk(capital), gross_sales_isk: isk(sales), net_sales_isk: isk(net),
+    quantity, capital_required_isk: acquisition, initial_acquisition_capital_isk: acquisition,
+    total_committed_isk: committed, gross_sales_isk: isk(sales), net_sales_isk: isk(net),
     buy_broker_fee_isk: isk(buyFee), sell_broker_fee_isk: isk(sellFee), sales_tax_isk: isk(sales * taxRate),
-    other_cost_isk, net_profit_isk: isk(net - capital), net_roi: capital > 0 ? (net - capital) / capital : null,
+    other_cost_isk, net_profit_isk: profit, net_roi: capital > 0 ? (net - capital) / capital : null,
+    net_roi_on_initial_capital: acquisition > 0 ? profit / acquisition : null,
+    net_roi_on_committed_capital: committed > 0 ? profit / committed : null,
     net_margin_percent: sales > 0 ? 100 * (net - capital) / sales : null,
     break_even_sell_unit_price_isk: Number.isFinite(breakEven) ? Math.ceil(breakEven * 100 / quantity) / 100 : null,
     max_break_even_buy_unit_price_isk: maxBuy > 0 ? Math.floor(maxBuy * 100 / quantity) / 100 : null,

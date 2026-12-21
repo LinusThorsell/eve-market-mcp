@@ -7,6 +7,7 @@ import { compatibilityDate, config, name, scope, time, UserError, version } from
 import { Esi } from './esi.js';
 import { Market } from './market.js';
 import { Metrics } from './metrics.js';
+import { sampleWorker, soakReport, workerState } from './operations.js';
 import { Portfolio } from './portfolio.js';
 import { Scanner } from './scanner.js';
 import { Sso } from './sso.js';
@@ -60,16 +61,17 @@ function addTool(server, name, description, inputSchema, handle) {
       const message = error instanceof UserError ? error.message : 'The EVE tool failed locally.';
       const code = error instanceof UserError ? error.code : 'INTERNAL_ERROR';
       metrics.error(code, traceId);
-      return { isError: true, content: [{ type: 'text', text: message }], structuredContent: {
+      const data = {
         error_code: code, message, retryable: error instanceof UserError && error.retryable,
-        retry_at: error.retryAt ? new Date(error.retryAt).toISOString() : null, trace_id: traceId,
+        retry_at: error instanceof UserError && Number.isFinite(error.retryAt) ? new Date(error.retryAt).toISOString() : null, trace_id: traceId,
         additional_context: error instanceof UserError ? error.context ?? {} : {},
-      } };
+      };
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
     }
   }));
 }
 
-function createServer({ market, character, wallet, portfolio, scanner, universe, sso, esi, store, profiles }) {
+function createServer({ market, character, wallet, portfolio, scanner, universe, sso, esi, store, profiles, regions }) {
   const tradingScope = new TradingScope(profiles, wallet, universe);
   const workflow = new TradingWorkflow(portfolio, scanner, wallet, character, tradingScope);
   const events = new TradingEvents(wallet, market, universe);
@@ -176,7 +178,7 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
     since: new Date(Date.now() - Number((input.period ?? '30d').slice(0, -1)) * time.day).toISOString(),
   }) : compact('performance', await portfolio.performance(input), input.detail));
   addTool(server, 'eve_scan_market', 'Discover station opportunities with retained regional history, eligible bids and skill-adjusted fees. Coverage describes the products analyzed. Use eve_allocate_trading_budget to validate item-specific prices. A separate watchlist shows unusual asks. Use next_cursor with the same wallet to page the pinned ranking.', {
-    ...walletSelection, station: station.optional(), region_id: region.optional(), budget: z.number().positive().optional(),
+    ...walletSelection, detail, station: station.optional(), region_id: region.optional(), budget: z.number().positive().optional(),
     min_net_roi: z.number().min(0).optional().describe('Minimum base-case net return as a fraction, for example 0.10 for 10%.'),
     min_daily_volume: z.number().min(0).optional(), min_median_daily_volume: z.number().min(0).optional(),
     min_days_with_activity: z.int().min(1).max(90).optional(),
@@ -191,7 +193,10 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
     limit: z.int().min(1).max(25).optional(), candidate_offset: z.int().min(0).optional().describe('Legacy offset into a newly ranked list. Prefer cursor.'),
     cursor: z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.\d{1,8}$/).optional()
       .describe('Resume a pinned ranking with the original wallet, ignoring other scan filters. Expires in 15 minutes.'),
-  }, (input) => scanner.scan(input));
+    watchlist_cursor: z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.\d{1,8}$/).optional()
+      .describe('Page only the saved anomaly watchlist using next_watchlist_cursor and the same wallet. Expires in 15 minutes.'),
+    watchlist_limit: z.int().min(1).max(25).optional().describe('Anomalies per page, default 5.'),
+  }, async (input) => compact('scan', await scanner.scan(input), input.detail));
   addTool(server, 'eve_market_scan_status', 'Read regional market collection progress and last complete snapshot freshness without contacting ESI.', {
     region_id: regionId,
   }, ({ region_id = 10000002 }) => ({ ...market.scanStatus(region_id), intelligence: scanner.index.status(region_id) }));
@@ -205,7 +210,7 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
     ...walletSelection, since: timestamp, cursor: z.uuid().optional(), detail, limit: z.int().min(1).max(100).optional(),
   }, (input) => events.list(input));
   addTool(server, 'eve_allocate_trading_budget', 'Build one hypothetical station trading plan from fresh item-specific books with a shared cash cap, future broker fees and visible order slots. Reserve is included within the budget cap. Each position reserves two slots.', {
-    ...walletSelection, station: station.optional(), budget: z.number().positive().optional(),
+    ...walletSelection, detail, station: station.optional(), budget: z.number().positive().optional(),
     reserve_isk: z.number().nonnegative().optional(), max_position_share: z.number().positive().max(1).optional(),
     max_new_orders: z.int().min(0).max(50).optional(), min_net_roi: z.number().nonnegative().optional(),
     min_net_profit_isk: z.number().nonnegative().optional(), min_unit_price: z.number().nonnegative().optional(),
@@ -213,18 +218,22 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
     max_volume_participation: z.number().positive().max(1).optional(), holding_period_days: z.int().min(1).max(30).optional(),
     validation_limit: z.int().min(1).max(12).optional().describe('Maximum item-specific validations, default 10 with a smaller bound for small plans.'),
     risk_profile: z.enum(['conservative', 'balanced', 'aggressive']).optional(),
-  }, (input) => workflow.allocate(input));
-  addTool(server, 'eve_health', 'Read local server, cache, request queue and regional job diagnostics. Includes server-side latency without the tunnel round trip.', {}, () => {
+  }, async (input) => compact('allocation', await workflow.allocate(input), input.detail));
+  addTool(server, 'eve_health', 'Read local diagnostics, worker heartbeat and optional persisted soak measurements. Collects no upstream data.', {
+    soak_hours: z.int().min(1).max(168).optional().describe('Include an operational report for the last 1 to 168 hours.'),
+  }, ({ soak_hours }) => {
     const guard = store.get('guard:esi');
     return { version, revision: process.env.EVE_MCP_REVISION || null, esi_compatibility_date: compatibilityDate,
       uptime_seconds: Math.floor(process.uptime()), database_status: store.db.prepare('SELECT 1').get() ? 'reachable' : 'unavailable',
-      database_modes: store.databaseModes(),
+      database_modes: store.databaseModes(), database_bytes: store.databaseSizes(),
       static_data_source: 'CCP Static Data /tranquility/latest/', static_data_release: universe.staticData.release ?? null,
       authenticated_character_count: sso.characters().filter((saved) => !saved.reauthorization_required).length,
       queues: store.queueLengths(Date.now()), regional_jobs: store.regionalJobIds().map((id) => market.scanStatus(id)),
       market_intelligence: [...new Set([...store.marketIndexRegions(), ...store.regionalJobIds()])].map((id) => scanner.index.status(id)),
       latest_scan_rejections: scanner.lastRejections ?? null,
       market_maintenance: store.getFresh('market-maintenance:heartbeat', Date.now()) ?? null,
+      worker: workerState(store, regions),
+      ...(soak_hours && { soak: soakReport(store, soak_hours) }),
       trading_tracking: store.get('trade-tracking:status') ?? null,
       retained_trading_event_observations: store.tradingObservationCounts(),
       esi_rate_limit: esi.lastLimits ?? null,
@@ -325,9 +334,26 @@ async function main() {
   const portfolio = new Portfolio(wallet, market, character, universe);
   const scanner = new Scanner(market, character, wallet, universe);
   const profiles = tradingProfiles(process.env.EVE_TRADING_ACCOUNTS);
+  const flushOperations = () => {
+    try { metrics.flushOperations(store); }
+    catch (error) { console.error(`Operational metrics flush failed (${error.name}).`); }
+  };
+  setInterval(flushOperations, 30 * time.second).unref();
+  process.once('beforeExit', flushOperations);
+  const stop = () => {
+    flushOperations();
+    process.exit(0);
+  };
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
   if (command === 'worker') {
     let maintenance;
     let heartbeat = 0;
+    let sampled = 0;
+    store.transaction(() => {
+      if (!store.get('operations:started_at')) store.set('operations:started_at', Date.now());
+      store.recordOperation('worker_started', {});
+    });
     const report = (operation, error) => console.error(JSON.stringify({ operation,
       error_code: error instanceof UserError ? error.code : 'INTERNAL_ERROR', trace_id: randomUUID() }));
     const tick = () => {
@@ -336,6 +362,10 @@ async function main() {
         if (now - heartbeat >= 30 * time.second) {
           heartbeat = now;
           store.set('market-maintenance:heartbeat', { at: new Date(now).toISOString(), regions: settings.marketRegions }, now + time.minute);
+        }
+        if (now - sampled >= time.minute) {
+          sampleWorker(store, settings.marketRegions, sampled, now);
+          sampled = now;
         }
         market.regional.maintain();
         maintenance ??= scanner.index.maintain(settings.marketRegions).catch((error) => report('history_maintenance', error))
@@ -347,7 +377,7 @@ async function main() {
     if (settings.trackTrades) new TradeTracking(wallet, market, store, portfolio, profiles).start();
     return;
   }
-  const server = createServer({ market, character, wallet, portfolio, scanner, universe, sso, esi, store, profiles });
+  const server = createServer({ market, character, wallet, portfolio, scanner, universe, sso, esi, store, profiles, regions: settings.marketRegions });
   await server.connect(new StdioServerTransport());
   if (settings.trackTrades && process.env.EVE_DEDICATED_WORKER !== 'true') new TradeTracking(wallet, market, store, portfolio, profiles).start();
 }

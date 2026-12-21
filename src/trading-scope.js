@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { UserError } from './config.js';
+import { time, UserError } from './config.js';
 import { reconcile, summarizeSales, oldestFirst } from './ledger.js';
 import { orderEvidence } from './portfolio.js';
 import { isk } from './trade-math.js';
@@ -104,6 +104,26 @@ export function reconcileScope(sources, profile, since) {
       : 'Each wallet has its own FIFO pool. Transfers between pools do not establish acquisition cost.' };
 }
 
+export function profileCash(sources, allWalletsResolved, movements) {
+  const ready = allWalletsResolved && sources.length > 0 && sources.every(({ balance_isk }) => Number.isFinite(balance_isk));
+  const times = sources.map(({ coverage }) => {
+    const freshness = coverage?.wallet_freshness;
+    return Date.parse(freshness?.last_modified ?? freshness?.fetched_at ?? freshness?.last_checked);
+  });
+  const timed = times.every(Number.isFinite);
+  const earliest = timed && times.length ? Math.min(...times) : null;
+  const latest = timed && times.length ? Math.max(...times) : null;
+  // A transfer can appear in the newer receiving balance while still
+  // remaining in the older source balance. Keep the two balances visible.
+  const overlap = earliest !== null && latest > earliest && movements.some((row) =>
+    ['internal_transfer', 'unknown_wallet_movement'].includes(row.classification)
+    && Date.parse(row.date) > earliest && Date.parse(row.date) <= latest);
+  return { combined_available_cash_isk: ready && !overlap ? isk(sources.reduce((sum, { balance_isk }) => sum + balance_isk, 0)) : null,
+    cash_aggregation: { status: !ready ? 'partial' : overlap ? 'unresolved_transfer_between_balance_snapshots' : 'observed_wallet_balances',
+      balance_source_span_seconds: earliest === null ? null : (latest - earliest) / time.second,
+      basis: 'Current balances of distinct wallets, observed independently. Spendable trading budget is scoped to the reference wallet.' } };
+}
+
 export class TradingScope {
   constructor(profiles, wallet, universe) {
     Object.assign(this, { profiles, wallet, universe });
@@ -173,11 +193,14 @@ export class TradingScope {
           journal_freshness: journal.value ?? null, retained_transactions: records.transactions.length } });
     }
     const ledger = reconcileScope(sources, profile, from);
+    const cash = profileCash(sources, !warnings.length, ledger.capital_movements);
+    if (cash.cash_aggregation.status === 'unresolved_transfer_between_balance_snapshots') {
+      warnings.push({ code: 'CASH_SNAPSHOT_TRANSFER_OVERLAP' });
+    }
     const { names, error } = await this.universe.itemNames(ledger.recent.slice(0, limit).map(({ type_id }) => type_id));
     return { trading_account, reference_station: profile.reference_station, since: from,
       wallets: sources.map(({ wallet, balance_isk, coverage }) => ({ wallet, balance_isk, coverage })),
-      combined_available_cash_isk: !warnings.length && sources.length && sources.every(({ balance_isk }) => balance_isk !== null)
-        ? isk(sources.reduce((sum, { balance_isk }) => sum + balance_isk, 0)) : null,
+      ...cash,
       realized: ledger.realized, capital: ledger.capital, provenance: ledger.provenance, shared_fifo: ledger.shared_fifo,
       duplicates_deduplicated: ledger.duplicates_deduplicated, conflicting_transaction_ids: ledger.conflicting_transaction_ids,
       fee_diagnostics_by_wallet: ledger.fee_diagnostics_by_wallet,

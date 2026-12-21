@@ -100,6 +100,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     tool('eve_trading_events', { wallet_division: 2 }),
     tool('eve_allocate_trading_budget', { wallet_division: 2, budget: 800000, reserve_isk: 200000, max_new_orders: 4 }),
     tool('eve_trading_performance', { trading_account: 'jita-trading', period: '7d' }),
+    tool('eve_health', { soak_hours: 12 }),
   ];
   function run(calls) {
     const input = join(directory, 'rpc.in');
@@ -300,6 +301,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(resultAt(55).wallets.length, 2);
   assert.equal(resultAt(55).combined_available_cash_isk, 3734567.89);
   assert.ok(resultAt(55).transactions.some(({ transaction_id, wallet }) => transaction_id === '2000' && wallet.mode === 'personal'));
+  assert.ok(resultAt(56).soak.foreground_server_latency_ms.samples >= 0);
   const sizes = [[41, 48], [42, 49], [29, 50], [43, 51]].map(([standard, summary]) => ({
     tool: requests[standard].params.name, standard: Buffer.byteLength(JSON.stringify(resultAt(standard))),
     summary: Buffer.byteLength(JSON.stringify(resultAt(summary))),
@@ -308,6 +310,27 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   const briefBytes = Buffer.byteLength(JSON.stringify(resultAt(52)));
   assert.ok(briefBytes < 15_000);
   if (process.env.EVE_MCP_REPORT) console.log({ sizes, brief_bytes: briefBytes });
+
+  const errorAt = (reply, code) => {
+    assert.equal(reply.result.isError, true);
+    const data = reply.result.structuredContent;
+    assert.equal(data.error_code, code);
+    assert.match(data.trace_id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(JSON.parse(reply.result.content[0].text), data);
+    return data;
+  };
+  const zero = run([requests[0], requests[1],
+    tool('eve_value_inventory_item', { type_id: 35, region_id: 10000002, location_id: 60003760 })]).get(2);
+  const insufficient = errorAt(zero, 'INSUFFICIENT_INVENTORY');
+  assert.equal(insufficient.retryable, false);
+  assert.equal(insufficient.retry_at, null);
+  assert.equal(insufficient.additional_context.available_quantity, 0);
+  const throttled = run([requests[0], requests[1], tool('eve_market_history', { type_id: 34567 })]).get(2);
+  const retry = errorAt(throttled, 'ESI_BACKOFF');
+  assert.equal(retry.retryable, true);
+  assert.ok(Date.parse(retry.retry_at) > Date.now());
+  const duringBackoff = run([requests[0], requests[1], tool('eve_market_history', { type_id: 34568 })]).get(2);
+  assert.equal(errorAt(duringBackoff, 'ESI_BACKOFF').retry_at, retry.retry_at);
 
   const reopened = new State(directory);
   try {

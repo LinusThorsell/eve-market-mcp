@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { gzip, gunzip } from 'node:zlib';
 import { time, UserError } from './config.js';
+import { recordTask } from './operations.js';
 
 const compress = promisify(gzip);
 const decompress = promisify(gunzip);
@@ -15,8 +16,9 @@ const percentile = (samples, fraction) => samples.length
   ? Math.round([...samples].sort((a, b) => a - b)[Math.ceil(samples.length * fraction) - 1]) : null;
 
 export class RegionalSnapshots {
-  constructor(store, collect, { margin = 20 * time.second, scheduledRegions = [] } = {}) {
-    Object.assign(this, { store, collect, margin, scheduledRegions });
+  constructor(store, collect, { margin = 20 * time.second, scheduledRegions = [], progressTimeout = lease,
+    checkpointInterval = checkpoint } = {}) {
+    Object.assign(this, { store, collect, margin, scheduledRegions, progressTimeout, checkpointInterval });
     this.snapshots = new Map();
     this.jobs = new Map();
     this.loads = new Map();
@@ -185,7 +187,11 @@ export class RegionalSnapshots {
         failures: previous?.failures ?? 0, last_failure: previous?.last_failure ?? previous?.error ?? null,
         consecutive_failures: previous?.consecutive_failures ?? 0, consecutive_successes: previous?.consecutive_successes ?? 0,
         pace_per_page_ms: previous?.pace_per_page_ms ?? 500,
-        attempt: automatic && previous?.state !== 'ready' ? (previous?.attempt ?? 0) + 1 : 1 };
+        attempt: automatic && previous?.state !== 'ready' && !previous?.restart_cycle_at ? (previous?.attempt ?? 0) + 1 : 1 };
+      if (previous?.state === 'collecting' && previous.lease_until <= now) {
+        recordTask(this.store, 'regional', Date.parse(previous.started_at) || now,
+          { outcome: 'recovered', region_id: region, error_code: 'SCAN_LEASE_EXPIRED', pages: previous.pages_completed });
+      }
       this.store.set(key, next, now + retention);
       this.store.set('market-scan:active', { id: next.id, region, until: next.lease_until }, next.lease_until);
       return next;
@@ -207,6 +213,9 @@ export class RegionalSnapshots {
     });
     const task = (async () => {
       let written = now;
+      const cancellation = new AbortController();
+      const interrupted = new Promise((resolve, reject) => cancellation.signal.addEventListener('abort',
+        () => reject(cancellation.signal.reason), { once: true }));
       let firstPageAt;
       const services = [];
       const queues = [];
@@ -231,6 +240,10 @@ export class RegionalSnapshots {
       };
       const renew = setInterval(() => {
         const at = Date.now();
+        if (at - Date.parse(job.last_progress_at) >= this.progressTimeout) {
+          cancellation.abort(new UserError('Regional collection stopped making progress.', { code: 'SCAN_WATCHDOG_TIMEOUT', retryable: true }));
+          return;
+        }
         if (at - written < checkpoint) return;
         try {
           observe();
@@ -238,10 +251,11 @@ export class RegionalSnapshots {
         } catch {
           // A later checkpoint will retry. The final install still checks ownership.
         }
-      }, checkpoint);
+      }, this.checkpointInterval);
       renew.unref();
       try {
-        const snapshot = await this.collect(region, (completed, total, generation) => {
+        const collection = this.collect(region, (completed, total, generation) => {
+          cancellation.signal.throwIfAborted();
           const at = Date.now();
           if (completed === 1) firstPageAt = at;
           Object.assign(job, { pages_completed: completed, pages_total: total, last_progress_at: iso(at),
@@ -251,11 +265,12 @@ export class RegionalSnapshots {
             throw new UserError('This regional snapshot job has been replaced.', { code: 'SCAN_INTERRUPTED', retryable: true });
           }
           if (completed === 1 || at - written >= checkpoint) written = at;
-        }, { planCollection: estimate, onTiming: timing,
+        }, { planCollection: estimate, onTiming: timing, signal: cancellation.signal,
           onPageFailure: () => { job.page_failures = (job.page_failures ?? 0) + 1; }, collectionConcurrency: () => {
           job.concurrency = services.length < 8 ? 4 : Math.max(2, Math.min(4, Math.ceil(percentile(services, .8) / 300) + 1));
           return job.concurrency;
         } });
+        const snapshot = await Promise.race([collection, interrupted]);
         if (snapshot.cacheable === false) throw new UserError('ESI did not permit caching a page in the regional snapshot.',
           { code: 'ESI_BACKOFF', retryAt: Date.parse(snapshot.freshness.expires_at) });
         const payload = (await compress(JSON.stringify(snapshot.data))).toString('base64');
@@ -273,6 +288,7 @@ export class RegionalSnapshots {
           this.store.set(this.key(region, 'snapshot-data'), { id: job.id, payload }, retainUntil);
           this.store.set(this.key(region, 'snapshot'), { id: job.id, freshness: snapshot.freshness,
             pages: job.pages_total, order_count: snapshot.data.length, completed_at: iso(Date.now()), retain_until: retainUntil }, retainUntil);
+          recordTask(this.store, 'regional', now, { outcome: 'success', region_id: region, pages: job.pages_total, orders: snapshot.data.length });
         });
         if (!installed) return null;
         const complete = { ...snapshot, snapshot_id: job.id };
@@ -284,17 +300,22 @@ export class RegionalSnapshots {
         learn();
         const deferred = error.code === 'ESI_SNAPSHOT_WINDOW';
         if (!deferred) job.page_failures ??= 1;
-        const retryAt = Math.max(Date.now() + time.second, error.retryAt ?? Date.now() + 10 * time.second);
+        const restartCycle = job.attempt >= maxAttempts && !deferred;
+        const retryAt = Math.max(Date.now() + time.second, error.retryAt ?? Date.now() + 10 * time.second,
+          restartCycle ? Date.now() + 5 * time.minute : 0);
         const retryable = !['ESI_ACCESS_REFUSED', 'ESI_NOT_FOUND', 'MISSING_PERMISSION'].includes(error?.code);
         const failure = {
           error_code: error instanceof UserError ? error.code : 'SCAN_FAILED', retryable,
           retry_at: iso(retryAt), message: error instanceof UserError ? error.message : 'The regional market snapshot could not be collected.',
           ...(error instanceof UserError && error.context ? { additional_context: error.context } : {}),
         };
-        update({ state: 'failed', lease_until: 0, retry_at: retryAt, failures: job.failures + 1, error: failure,
+        update({ state: 'failed', lease_until: 0, retry_at: retryAt, restart_cycle_at: restartCycle ? retryAt : null,
+          failures: job.failures + 1, error: failure,
           consecutive_failures: job.consecutive_failures + Number(!deferred),
           consecutive_successes: deferred ? job.consecutive_successes : 0,
-          last_failure: { ...failure, failed_at: iso(Date.now()) } });
+          last_failure: { ...failure, failed_at: iso(Date.now()) } }, () =>
+          recordTask(this.store, 'regional', now, { outcome: deferred ? 'deferred' : 'failure', region_id: region,
+            error_code: failure.error_code, retry_at: failure.retry_at, pages: job.pages_completed }));
         return null;
       } finally {
         clearInterval(renew);
@@ -310,9 +331,15 @@ export class RegionalSnapshots {
 
   async read(region) {
     const snapshot = this.cached(region) ?? await this.load(region);
-    if (snapshot && Date.parse(snapshot.freshness.expires_at) > Date.now()) return snapshot;
+    if (snapshot && Date.parse(snapshot.freshness.expires_at) > Date.now()) {
+      this.store.metrics?.count('regional_snapshot_fresh_served');
+      return snapshot;
+    }
     const job = this.start(region);
-    if (snapshot) return { ...snapshot, freshness: { ...snapshot.freshness, stale: true } };
+    if (snapshot) {
+      this.store.metrics?.count('regional_snapshot_stale_served');
+      return { ...snapshot, freshness: { ...snapshot.freshness, stale: true } };
+    }
     return job ? Promise.race([job, sleep(1_500, null, { ref: false })]) : null;
   }
 }

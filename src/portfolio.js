@@ -879,6 +879,8 @@ export class Portfolio {
     if (result.capital.buy_orders_missing_escrow) issues.push({ code: 'BUY_ORDER_ESCROW_UNAVAILABLE', orders: result.capital.buy_orders_missing_escrow });
     if (assets.corporation_deliveries?.status === 'unavailable') unavailable.push('corporation_deliveries');
     if (personalBasis?.status === 'unavailable') unavailable.push('personal_wallet_basis');
+    for (const { code } of issues) this.market.esi?.metrics?.count(`trading_quality_${code}`);
+    if (unavailable.length) this.market.esi?.metrics?.count('trading_quality_PORTFOLIO_PARTIAL');
     result.data_quality = tradingView({ ...result.freshness, corporation_deliveries: assets.corporation_deliveries?.freshness,
       listed_market_books: freshnessRange(liquidationGroups.map((row) => row.market_freshness)),
       listed_market_history: freshnessRange(liquidationGroups.map((row) => row.history_freshness)) }, issues, unavailable.sort());

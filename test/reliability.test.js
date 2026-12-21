@@ -2,15 +2,21 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { time } from '../src/config.js';
+import { compact } from '../src/detail.js';
 import { Esi } from '../src/esi.js';
 import { Market } from '../src/market.js';
+import { Metrics } from '../src/metrics.js';
+import { recordTask, sampleWorker, soakReport, workerState } from '../src/operations.js';
 import { Portfolio } from '../src/portfolio.js';
+import { RegionalSnapshots } from '../src/regional-snapshots.js';
 import { liquiditySizing, opportunityScenarios, Scanner } from '../src/scanner.js';
 import { State } from '../src/state.js';
 import { TradingEvents } from '../src/trading-events.js';
-import { allocateCandidates } from '../src/trading-workflow.js';
+import { allocateCandidates, TradingWorkflow } from '../src/trading-workflow.js';
 import { orderHistoryOwner } from '../src/wallet.js';
 
 const iso = (ms) => new Date(ms).toISOString();
@@ -70,6 +76,90 @@ test('continuous history enrichment advances across restarts without a market sc
   } finally { reopened.close(); }
 });
 
+test('worker progress watchdog abandons a frozen refresh, preserves the old book and recovers an expired lease', async (t) => {
+  const { state } = setup(t);
+  const now = Date.now();
+  const snapshot = { id: 'existing', completed_at: iso(now), freshness: { expires_at: iso(now - 1) },
+    retain_until: now + time.hour, order_count: 7 };
+  state.set(`market-scan:snapshot:${region}`, snapshot);
+  state.set(`market-scan:job:${region}`, { id: 'dead', state: 'collecting', started_at: iso(now - time.minute),
+    lease_until: now - 1, pages_completed: 4 });
+  let signal;
+  const watchdog = new RegionalSnapshots(state, async (id, onProgress, plan) => {
+    signal = plan.signal;
+    await sleep(55);
+  }, { scheduledRegions: [region], progressTimeout: 15, checkpointInterval: 5 });
+  assert.equal(await watchdog.start(region, { automatic: true }), null);
+  assert.equal(signal.aborted, true);
+  assert.equal(watchdog.status(region).last_error.error_code, 'SCAN_WATCHDOG_TIMEOUT');
+  assert.equal(watchdog.status(region).snapshot_stale, true);
+  assert.equal(watchdog.status(region).snapshot_order_count, 7);
+  assert.equal(soakReport(state, 1).lease_recoveries, 1);
+  for (const timer of watchdog.retries.values()) clearTimeout(timer);
+});
+
+test('soak samples survive a restart and separate stale data, cache wait and abandoned work', async (t) => {
+  const { directory, state } = setup(t);
+  const now = Date.now();
+  const minute = time.minute;
+  const snapshot = { id: 'prior', freshness: { expires_at: iso(now + minute / 2) },
+    completed_at: iso(now), retain_until: now + time.hour };
+  state.set(`market-scan:snapshot:${region}`, snapshot);
+  state.set('market-maintenance:heartbeat', { at: iso(now), regions: [region] });
+  assert.equal(workerState(state, [region], now).state, 'waiting_for_cache_boundary');
+  state.set(`market-index:job:${region}`, { started_at: iso(now - minute), lease_until: now - 1 });
+  assert.equal(workerState(state, [region], now).state, 'stalled_or_abandoned');
+  state.remove(`market-index:job:${region}`);
+  sampleWorker(state, [region], null, now);
+  recordTask(state, 'regional', now - 4000, { at: now, outcome: 'success', region_id: region });
+  recordTask(state, 'history', now, { at: now + 20_000, outcome: 'failure', region_id: region, error_code: 'ESI_UPSTREAM' });
+  state.recordOperation('backoff', { until: now + 40_000 }, now + 20_000);
+  const metrics = new Metrics();
+  metrics.count('esi_requests_sent');
+  await metrics.measureTool('test', async () => {});
+  metrics.flushOperations(state);
+  const reopened = new State(directory);
+  try {
+    sampleWorker(reopened, [region], now, now + minute);
+    const report = soakReport(reopened, 1, now + minute);
+    assert.equal(report.market[0].fresh_fraction, .5);
+    assert.equal(report.market[0].stale_fraction, .5);
+    assert.equal(report.task_outcomes.regional.success, 1);
+    assert.equal(report.task_failure_reasons['history:ESI_UPSTREAM'], 1);
+    assert.equal(report.esi.observed_backoff_ms, 20_000);
+    assert.equal(report.esi.request_and_rate_counters.esi_requests_sent, 1);
+    assert.equal(report.foreground_server_latency_ms.samples, 1);
+  } finally { reopened.close(); }
+});
+
+test('opening a v0.7.0 database adds soak storage without dropping the queue or private archive', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'eve-mcp-operations-migration-'));
+  try {
+    const seed = new State(directory);
+    seed.set(`market-scan:snapshot:${region}`, { id: 'existing' });
+    seed.retain('owner', 'transaction', [['5', { transaction_id: '5' }]]);
+    seed.enqueueEsi('existing-request', false, false, Date.now() + time.minute);
+    seed.close();
+    const cache = new DatabaseSync(join(directory, 'public-cache.sqlite'));
+    cache.exec('ALTER TABLE request_queue DROP COLUMN queued_at');
+    cache.close();
+    const ledger = new DatabaseSync(join(directory, 'state.sqlite'));
+    ledger.exec('DROP TABLE operations_log');
+    ledger.close();
+    const reopened = new State(directory);
+    try {
+      assert.equal(reopened.queueLengths(Date.now()).foreground, 1);
+      assert.equal(reopened.queueLengths(Date.now()).oldest_queued_at, null);
+      reopened.enqueueEsi('new-request', true, true, Date.now() + time.minute);
+      assert.ok(reopened.queueLengths(Date.now()).oldest_queued_at);
+      assert.equal(reopened.get(`market-scan:snapshot:${region}`).id, 'existing');
+      assert.equal(reopened.history('owner', 'transaction')[0].transaction_id, '5');
+      recordTask(reopened, 'history', Date.now(), { outcome: 'success' });
+      assert.equal(soakReport(reopened, 1).task_outcomes.history.success, 1);
+    } finally { reopened.close(); }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('budget plans preserve cash, future fees, concentration and slots across sizes and risk profiles', () => {
   const history = { median_daily_price_isk: 3100, lower_quartile_daily_price_isk: 2900, latest_daily_average_isk: 3000,
     average_daily_regional_volume: 10_000, days_with_activity: 14, freshness: { stale: false } };
@@ -101,6 +191,47 @@ test('budget plans preserve cash, future fees, concentration and slots across si
       }
     }
   }
+});
+
+test('allocation removes early quotes that expire during later batches and summarizes validated replacements', async (t) => {
+  const now = Date.parse('2026-04-04T12:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const freshness = { expires_at: iso(now + time.minute), stale: false };
+  const skill = { skill_id: 3443, trained_skill_level: 5, active_skill_level: 5 };
+  const history = { median_daily_price_isk: 3000, lower_quartile_daily_price_isk: 2700, latest_daily_average_isk: 2900,
+    average_daily_regional_volume: 10_000, median_reported_day_volume: 8000, days_requested: 14, days_with_activity: 14,
+    recent_average_daily_volume: 5000, freshness };
+  const available_isk = 8_000_000;
+  const market = { itemBook: async (id) => {
+    if (id === 4) t.mock.timers.tick(2 * time.second);
+    return { data: [{ order_id: 'buy', price: 1800, volume_remain: 80, is_buy_order: true },
+      { order_id: 'sell', price: 3200, volume_remain: 100, is_buy_order: false }],
+    freshness: id <= 3 ? { expires_at: iso(now + 1800), stale: false } : freshness };
+  }, eligibleOrders: async (orders) => ({ orders, unresolved: 0 }) };
+  const candidates = Array.from({ length: 12 }, (_, i) => ({ type_id: i + 1, proposed_buy_isk: 1700,
+    proposed_sell_isk: 3200, name: String(i + 1), history, warnings: [],
+    ranking_components: { coverage_weight: 1, volatility_penalty: 1, concentration_penalty: 1 } }));
+  const scanner = Object.assign(Object.create(Scanner.prototype), { market, universe: { station: async () => venue },
+    scan: async () => ({ status: 'complete', items: candidates }),
+    tradingContext: async () => ({ account, venue, exposure: new Map(), own: new Set(), reconciliation: { freshness },
+      assets: { freshness }, fees: { broker_percent: 2, sales_tax_percent: 5, freshness } }),
+  });
+  const workflow = new TradingWorkflow(null, scanner, {
+    account: async () => account, accountBalance: async () => ({ available_isk, freshness }),
+  }, { fetchSkills: async () => ({ data: { skills: [skill] }, freshness }) });
+  const plan = await workflow.allocate({ budget: available_isk, max_new_orders: 16, validation_limit: 12 });
+  const summary = compact('allocation', plan, 'summary');
+  assert.equal(plan.status, 'validated');
+  assert.equal(plan.selected.length, 8);
+  assert.deepEqual(plan.validations.slice(0, 3).map(({ validation_status }) => validation_status), ['stale', 'stale', 'stale']);
+  assert.equal(plan.recommendation_expires_at, freshness.expires_at);
+  assert.ok(plan.selected.every((row) => row.type_id >= 4
+    && row.sizing.estimated_regional_participation === row.quantity / (5000 * row.sizing.holding_period_days)));
+  assert.equal(plan.total_committed_isk, summary.total_committed_isk);
+  assert.equal(summary.selected.length, plan.selected.length);
+  const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
+  assert.ok(bytes(summary) < 15_000);
+  if (process.env.EVE_MCP_REPORT) console.log({ allocation_standard_bytes: bytes(plan), allocation_summary_bytes: bytes(summary) });
 });
 
 test('liquidity sizing uses only retained sale days at the selected station and preserves the regional cap', (t) => {

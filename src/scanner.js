@@ -23,12 +23,10 @@ export function opportunityScenarios(buy, ask, quantity, history, rates, bids) {
   ];
   const scenarios = Object.fromEntries(quotes.map(([name, sell, assumption]) => {
     const plan = profitability({ ...rates, buy_price: buy, sell_price: sell, quantity });
-    const committed = isk(plan.capital_required_isk + plan.sell_broker_fee_isk);
     return [name, { ...plan, sell_unit_price_isk: sell, assumption,
       confidence: name === 'optimistic' ? 'visible_ask_only' : history.freshness?.stale || history.days_with_activity < 4
         ? 'limited_regional_evidence' : 'regional_reference',
-      future_listing_fee_isk: plan.sell_broker_fee_isk, total_committed_isk: committed,
-      net_roi_on_committed_capital: plan.net_profit_isk / committed }];
+      future_listing_fee_isk: plan.sell_broker_fee_isk }];
   }));
   if (bids) {
     const take = sellToBids(bids, quantity, rates.sales_tax_percent);
@@ -45,10 +43,14 @@ export function quantityWithin(buy, sell, maxUnits, budget, rates) {
   while (low < high) {
     const quantity = Math.ceil((low + high) / 2);
     const plan = profitability({ ...rates, buy_price: buy, sell_price: sell, quantity });
-    if (isk(plan.capital_required_isk + plan.sell_broker_fee_isk) <= budget) low = quantity;
+    if (plan.total_committed_isk <= budget) low = quantity;
     else high = quantity - 1;
   }
   return low;
+}
+
+export function volumeParticipation(quantity, dailyVolume, holdingDays) {
+  return dailyVolume > 0 ? quantity / (dailyVolume * holdingDays) : null;
 }
 
 export function liquiditySizing(history, { participation = .05, holdingDays = 1, bids, asks, existing = 0, observedSales } = {}) {
@@ -67,9 +69,22 @@ export function liquiditySizing(history, { participation = .05, holdingDays = 1,
     local_visible_depth_cap_quantity: localDepth, existing_exposure_quantity: existing,
     observed_wallet_sale_days: observedSales?.length ?? 0, observed_wallet_sales_cap_quantity: observedCap,
     estimated_regional_units_per_day: recent, max_regional_participation: participation, holding_period_days: holdingDays,
-    estimated_regional_participation: history.average_daily_regional_volume > 0
-      ? cap / (history.average_daily_regional_volume * holdingDays) : null,
+    estimated_regional_participation: volumeParticipation(cap, recent, holdingDays),
     reduced_for_uncertainty: cap < unconstrained, local_execution_volume_available: false };
+}
+
+function fillEvidence(buy, history, bids, asks, quantity, liquidation) {
+  const reference = history.median_daily_price_isk;
+  const ratio = reference > 0 ? buy / reference : null;
+  const penalty = ratio !== null && ratio < .75 ? Math.max(.25, ratio / .75) : 1;
+  const warnings = [];
+  if (penalty < 1) warnings.push('low_bid_relative_to_regional_trades');
+  if (liquidation.quantity_covered < quantity) warnings.push('limited_immediate_liquidation_depth');
+  else if (liquidation.net_profit_if_fully_liquidated_isk < 0) warnings.push('immediate_liquidation_loss');
+  return { purchase_fill_difficulty: penalty < 1 ? 'elevated_heuristic' : 'unknown',
+    bid_to_regional_median_ratio: ratio, acquisition_fill_penalty: penalty,
+    visible_buy_orders: bids.length, visible_sell_orders: asks.length,
+    immediate_liquidation_coverage: liquidation.quantity_covered / quantity, warnings };
 }
 
 function scopeKey(account) {
@@ -83,20 +98,27 @@ export class Scanner {
     this.metrics = this.index.metrics;
   }
 
-  async render(page, rows, offset, limit, id) {
-    const visible = rows.slice(offset, offset + limit);
-    const watchlist = page.watchlist ?? [];
-    const { names, error } = await this.universe.itemNames([...visible, ...watchlist].map(({ type_id }) => type_id));
-    const next = offset + visible.length < rows.length ? offset + visible.length : null;
+  async render(page, rows, offset, limit, id, watchlist, watchlistLimit, watchlistOffset = 0, watchlistOnly = false) {
+    const visible = watchlistOnly ? [] : rows.slice(offset, offset + limit);
+    const anomalies = watchlist.slice(watchlistOffset, watchlistOffset + watchlistLimit);
+    const { names, error } = await this.universe.itemNames([...visible, ...anomalies].map(({ type_id }) => type_id));
+    const now = Date.now();
+    const expired = page.market_freshness.stale || Date.parse(page.market_freshness.expires_at) <= now;
+    const next = !watchlistOnly && offset + visible.length < rows.length ? offset + visible.length : null;
+    const nextAnomaly = watchlistOffset + anomalies.length;
     return { ...page, name_lookup_error: error, next_candidate_offset: next,
+      ...(expired && { status: 'stale_snapshot', market_freshness: { ...page.market_freshness, stale: true } }),
       next_cursor: next === null || !id ? null : `${id}.${next}`,
-      watchlist: watchlist.map((item) => ({ name: names.get(item.type_id) ?? null, ...item,
+      next_watchlist_cursor: id && nextAnomaly < watchlist.length ? `${id}.${nextAnomaly}` : null,
+      watchlist_offset: watchlistOffset, watchlist_page_only: watchlistOnly,
+      watchlist: anomalies.map((item) => ({ name: names.get(item.type_id) ?? null, ...item,
         history_freshness: { ...item.history_freshness,
-          stale: item.history_freshness.stale || Date.parse(item.history_freshness.expires_at) <= Date.now() } })),
-      items: visible.map((item) => ({ name: names.get(item.type_id) ?? null, ...item })) };
+          stale: item.history_freshness.stale || Date.parse(item.history_freshness.expires_at) <= now } })),
+      items: visible.map((item) => ({ name: names.get(item.type_id) ?? null, ...item,
+        ...(expired && { validation_status: 'stale_discovery' }) })) };
   }
 
-  async continue(account, cursor, limit) {
+  async continue(account, cursor, limit, watchlistLimit, watchlistOnly) {
     const [id, offset] = cursor.split('.');
     const saved = this.store.getFresh(cursorKey(id), Date.now());
     if (!saved || saved.owner !== scopeKey(account) || saved.epoch !== (this.store.get('auth:epoch') ?? 0)) {
@@ -111,7 +133,8 @@ export class Scanner {
     const current = this.market.scanStatus(saved.page.venue.region_id);
     const page = { ...saved.page, market_freshness: { ...market, stale }, collection: current,
       ...(stale && { status: 'stale_snapshot' }), pinned_ranking: true };
-    return this.render(page, rows, Number(offset), limit, id);
+    return this.render(page, rows, Number(offset), limit, id, saved.watchlist ?? page.watchlist ?? [],
+      watchlistLimit, watchlistOnly ? Number(offset) : 0, watchlistOnly);
   }
 
   async tradingContext(account, venue, balance) {
@@ -187,16 +210,19 @@ export class Scanner {
       const askDeviation = classifyPrice(sell, candidate.history.median_daily_price_isk);
       const { coverage_weight, volatility_penalty, concentration_penalty } = candidate.ranking_components;
       const penalty = 1 / (1 + Math.max(0, askDeviation - 20) / 100);
+      const liquidity = fillEvidence(buy, candidate.history, bids, asks, quantity, scenarios.immediate_liquidation);
       const score = isk(base.net_profit_isk / 2 * coverage_weight * volatility_penalty * concentration_penalty
-        * penalty * Math.min(1 + base.net_roi_on_committed_capital, 2));
+        * penalty * liquidity.acquisition_fill_penalty * Math.min(1 + base.net_roi_on_committed_capital, 2));
       const validation = mark('freshly_validated', null, freshness, { ...evaluation, unresolved_ranges: projected.unresolved,
         eligible_bid_units: bids.reduce((sum, row) => sum + row.volume_remain, 0), local_ask_units: asks.reduce((sum, row) => sum + row.volume_remain, 0),
         best_bid_minimum_quantity: bids[0].min_volume ?? 1, best_ask_minimum_quantity: asks[0].min_volume ?? 1,
         better_priced_buy_units_at_proposed_price: bids.filter(({ price }) => price > buy).reduce((sum, row) => sum + row.volume_remain, 0),
         better_priced_sell_units_at_proposed_price: asks.filter(({ price }) => price < sell).reduce((sum, row) => sum + row.volume_remain, 0),
-        liquidation_coverage: scenarios.immediate_liquidation.quantity_covered });
+        liquidation_coverage: scenarios.immediate_liquidation.quantity_covered, fill_evidence: liquidity });
       return { ...validation, candidate: { ...candidate, proposed_buy_isk: buy, proposed_sell_isk: sell, suggested_quantity: quantity,
-        scenarios, executable_bids: bids, ranking_score: score, validation, sizing: { ...sizing, final_quantity: quantity,
+        scenarios, executable_bids: bids, ranking_score: score, validation, fill_evidence: liquidity,
+        warnings: [...new Set([...candidate.warnings ?? [], ...liquidity.warnings])], sizing: { ...sizing, final_quantity: quantity,
+          estimated_regional_participation: volumeParticipation(quantity, sizing.estimated_regional_units_per_day, sizing.holding_period_days),
           binding_constraint: quantity < sizing.liquidity_cap_quantity ? 'position_cap_with_fees' : 'liquidity',
         } } };
     } catch (error) {
@@ -209,11 +235,12 @@ export class Scanner {
     min_daily_volume = 10, min_median_daily_volume = 0, min_days_with_activity, min_unit_price = 0,
     max_unit_price = 5_000_000, min_net_profit_isk = 0, max_price_volatility_percent, max_history_deviation_percent,
     include_category_ids, exclude_category_ids, include_market_group_ids, exclude_market_group_ids, max_item_capital_isk,
-    history_days = 14, exclude_existing_positions = true, limit = 25, candidate_offset = 0, cursor,
+    history_days = 14, exclude_existing_positions = true, limit = 25, candidate_offset = 0, cursor, watchlist_cursor, watchlist_limit = 5,
     max_volume_participation = .05, holding_period_days = 1 } = {}, captured) {
     const account = captured?.account ?? await this.wallet.account({ character_id, wallet, wallet_division });
     this.wallet.sso.session(assetsScope, account.id);
-    if (cursor) return this.continue(account, cursor, limit);
+    if (cursor && watchlist_cursor) throw new UserError('Use either cursor or watchlist_cursor.');
+    if (cursor || watchlist_cursor) return this.continue(account, cursor ?? watchlist_cursor, limit, watchlist_limit, Boolean(watchlist_cursor));
     if (min_unit_price > max_unit_price) throw new UserError('Minimum unit price must not exceed the maximum.');
     const epoch = this.store.get('auth:epoch') ?? 0;
     const venue = captured?.venue ?? await this.universe.station(station);
@@ -284,7 +311,8 @@ export class Scanner {
     }
     shortlist.sort((a, b) => b.priority - a.priority || a.type_id - b.type_id);
     const shortlistIds = new Set(shortlist.map(({ type_id }) => type_id));
-    this.store.prioritizeMarketHistory(region_id, [...exposure.keys()].slice(0, 100), 3);
+    this.store.prioritizeMarketHistory(region_id, [...exposure.keys()].slice(0, 100), 4);
+    this.store.prioritizeMarketHistory(region_id, shortlist.slice(0, 48).map(({ type_id }) => type_id), 3);
     const relevant = [...exposure.keys()].filter((id) => !shortlistIds.has(id) && markets.has(id)).slice(0, 8)
       .map((type_id) => ({ type_id }));
     this.metrics?.record('market_index_filter', filtering);
@@ -378,6 +406,11 @@ export class Scanner {
       }
       const scenarios = opportunityScenarios(buy, sell, quantity, history, rates, bids);
       const base = scenarios.base;
+      const liquidity = fillEvidence(buy, history, bids, asks, quantity, scenarios.immediate_liquidation);
+      if (volumeParticipation(quantity, sizing.estimated_regional_units_per_day, holding_period_days) > max_volume_participation) {
+        flags.push('minimum_unit_above_participation_target');
+      }
+      flags.push(...liquidity.warnings);
       if (exceedsDeviation || base.net_roi < min_net_roi || base.net_profit_isk < min_net_profit_isk || base.net_profit_isk <= 0) {
         const reason = exceedsDeviation ? 'historical_price_deviation' : 'base_case_profitability';
         const evidence = { ...example, base_profit_isk: base.net_profit_isk,
@@ -397,16 +430,19 @@ export class Scanner {
       const deviationPenalty = 1 / (1 + Math.max(0, askDeviation - 20) / 100);
       const roiWeight = Math.min(1 + base.net_roi_on_committed_capital, 2);
       const profitPerSlot = isk(base.net_profit_isk / 2);
-      const ranking_score = isk(profitPerSlot * coverageWeight * volatilityPenalty * concentrationPenalty * deviationPenalty * roiWeight);
+      const ranking_score = isk(profitPerSlot * coverageWeight * volatilityPenalty * concentrationPenalty * deviationPenalty
+        * roiWeight * liquidity.acquisition_fill_penalty);
       results.push({ ...base, type_id, best_buy_isk: bids[0].price, best_sell_isk: asks[0].price, proposed_buy_isk: buy,
         proposed_sell_isk: sell, suggested_quantity: quantity, sizing_regional_units_per_day: sizing.estimated_regional_units_per_day,
         sizing: { ...sizing, final_quantity: quantity, binding_constraint: quantity < sizing.liquidity_cap_quantity ? 'capital_and_fees' : 'regional_liquidity',
-          estimated_regional_participation: quantity / (history.average_daily_regional_volume * holding_period_days) },
+          estimated_regional_participation: volumeParticipation(quantity, sizing.estimated_regional_units_per_day, holding_period_days) },
         validation_status: book.freshness.stale ? 'stale_discovery' : 'discovery_only',
         order_slots_for_plan: 2, base_profit_per_slot_isk: profitPerSlot,
         maximum_total_committed_isk: scenarios.optimistic.total_committed_isk, scenarios, ranking_score,
         ranking_components: { coverage_weight: coverageWeight, volatility_penalty: volatilityPenalty,
-          concentration_penalty: concentrationPenalty, ask_deviation_penalty: deviationPenalty, capital_efficiency_weight: roiWeight },
+          concentration_penalty: concentrationPenalty, ask_deviation_penalty: deviationPenalty, capital_efficiency_weight: roiWeight,
+          acquisition_fill_penalty: liquidity.acquisition_fill_penalty },
+        fill_evidence: liquidity,
         ask_deviation_percent: askDeviation, acquisition_deviation_percent: bidDeviation, warnings: flags, signal,
         competing_buy_orders: bids.length, competing_sell_orders: asks.length,
         competing_buy_units_at_best: bids.filter(({ price }) => price === bids[0].price).reduce((sum, row) => sum + row.volume_remain, 0),
@@ -452,15 +488,15 @@ export class Scanner {
         unknown_or_pending_history_products: rejection.missing_history ?? 0, no_usable_history_products: rejection.no_reported_history ?? 0,
         scope: 'Ranking covers evaluated candidates with usable history.' },
       rejection_counts: rejection, rejected_examples: examples, intelligence: coverage, snapshot_id: book.snapshot_id,
-      watchlist: watchlist.slice(0, 5), watchlist_total: watchlist.length,
+      watchlist_total: watchlist.length,
       ranking_generation: generation, ranked_at: iso(Date.now()), upstream_message: coverage.update?.last_error ?? null,
       note: 'Top-level profit fields use the base case. Each plan reserves the optimistic sell listing fee up front. Regional volume and prices guide comparisons and sizing. Execution and station volumes are unknown.' };
     let id;
-    if (candidate_offset + limit < results.length && (this.store.get('auth:epoch') ?? 0) === epoch) {
+    if ((candidate_offset + limit < results.length || watchlist_limit < watchlist.length) && (this.store.get('auth:epoch') ?? 0) === epoch) {
       id = generation;
       const expires = Date.now() + 15 * time.minute;
-      this.store.saveCursor(cursorKey(id), { owner: scopeKey(account), epoch, page, rows: results }, expires);
+      this.store.saveCursor(cursorKey(id), { owner: scopeKey(account), epoch, page, rows: results, watchlist }, expires);
     }
-    return this.render(page, results, candidate_offset, limit, id);
+    return this.render(page, results, candidate_offset, limit, id, watchlist, watchlist_limit);
   }
 }

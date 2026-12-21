@@ -230,7 +230,7 @@ export class Character {
     return {
       ...fees, broker_percent: broker_fee_percent ?? (npc || !location_id ? fees.npc_broker_fee_percent : null),
       broker_basis: broker_fee_percent !== undefined ? 'Provided market-window rate' : inputs ? 'Raw standings when known, zero otherwise' : 'NPC estimate applies zero for omitted standings',
-      location_id: location_id ?? null, freshness,
+      location_id: location_id ?? null, freshness, standings_freshness: standing?.freshness ?? null,
     };
   }
 
