@@ -4,7 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const name = 'eve-market-mcp';
-export const version = '0.5.1';
+export const version = '0.6.0';
 export const scope = 'esi-markets.read_character_orders.v1';
 export const skillsScope = 'esi-skills.read_skills.v1';
 export const assetsScope = 'esi-assets.read_assets.v1';

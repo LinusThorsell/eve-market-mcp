@@ -454,7 +454,9 @@ test('collects and refreshes 427 Forge pages, serves the last complete generatio
   assert.equal(foregroundCount, 1);
   assert.equal(metrics.report().counters.esi_inflight_deduplicated, 1);
 
-  market.history = async ({ type_id }) => ({ average_daily_regional_volume: type_id === 36 ? 5 : 10_000, freshness: cold.freshness });
+  const sampleHistory = (type_id) => ({ freshness: { ...cold.freshness, expires_at: new Date(start + time.day).toISOString() },
+    daily: Array.from({ length: 14 }, (_, i) => ({ date: new Date(start - (i + 1) * time.day).toISOString().slice(0, 10),
+      average: 1800, volume: type_id === 36 ? 5 : 10_000 })) });
   market.characterOrders = async () => ({ data: [quote(490, 34, true, 1000)], freshness: cold.freshness });
   const scanner = new Scanner(market, {
     fetchTradingAssets: async () => ({ data: [], freshness: cold.freshness }),
@@ -463,6 +465,7 @@ test('collects and refreshes 427 Forge pages, serves the last complete generatio
     account: async () => ({ id: '123' }), accountBalance: async () => ({ available_isk: 25_000, freshness: cold.freshness }),
     sso: { session() {} },
   }, universe);
+  for (const type of [34, 35, 36, 37, 38, 39]) scanner.index.record(region, type, sampleHistory(type));
   try {
     const result = await scanner.scan({ budget: 10_000, limit: 5, min_net_roi: .2, min_daily_volume: 10, max_unit_price: 10_000 });
     assert.equal(result.status, 'stale_snapshot');
@@ -471,11 +474,11 @@ test('collects and refreshes 427 Forge pages, serves the last complete generatio
     assert.deepEqual(result.items.map(({ type_id }) => type_id).sort(), [35, 39]);
     const item = result.items.find(({ type_id }) => type_id === 35);
     assert.equal(item.best_buy_isk, 1200);
-    assert.equal(item.suggested_quantity, 8);
-    assert.equal(item.sales_tax_isk, +(item.gross_sales_isk * .05).toFixed(2));
-    assert.equal(item.buy_broker_fee_isk, 192.16);
+    assert.equal(item.suggested_quantity, 7);
+    assert.equal(item.scenarios.base.sales_tax_isk, +(item.gross_sales_isk * .05).toFixed(2));
+    assert.equal(item.buy_broker_fee_isk, 168.14);
     assert.equal(item.sell_broker_fee_isk, +(item.gross_sales_isk * .02).toFixed(2));
-    assert.ok(item.capital_required_isk <= 10_000);
+    assert.ok(item.maximum_total_committed_isk <= 10_000);
   } finally {
     release.resolve();
     await market.regional.jobs.get(region);

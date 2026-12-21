@@ -84,6 +84,7 @@ export class Market {
     }
     if (!system) return { orders: local, unresolved: remote.length };
     let unresolved = 0;
+    const ranged = [];
     for (const order of remote) {
       if (order.range === 'region' || system === order.system_id) local.push(order);
       else if (order.range === 'solarsystem' && order.system_id) continue;
@@ -95,10 +96,16 @@ export class Market {
             return null;
           }));
         }
-        const jumps = await routes.get(pair);
-        if (jumps == null) unresolved += 1;
-        else if (jumps <= Number(order.range)) local.push(order);
+        const request = routes.get(pair);
+        if (request == null) unresolved++;
+        else ranged.push({ order, request });
       } else unresolved += 1;
+    }
+    await Promise.all(new Set(ranged.map(({ request }) => request)));
+    for (const { order, request } of ranged) {
+      const jumps = await request;
+      if (jumps == null) unresolved++;
+      else if (jumps <= Number(order.range)) local.push(order);
     }
     return { orders: local, unresolved };
   }
@@ -135,10 +142,14 @@ export class Market {
   }
 
   async history({ type_id, region_id = forge, days = 14 }) {
-    const { data, freshness } = await this.esi.array(`/markets/${region_id}/history/`, { type_id }, {
+    const { data, freshness, cacheable } = await this.esi.array(`/markets/${region_id}/history/`, { type_id }, {
       fallback: time.day, history: true,
     });
     const today = new Date().toISOString().slice(0, 10);
+    if (this.intelligence && cacheable !== false) {
+      const retainedFrom = new Date(Date.parse(today) - 90 * time.day).toISOString().slice(0, 10);
+      this.intelligence.record(region_id, type_id, { daily: data.filter(({ date }) => date >= retainedFrom && date < today), freshness });
+    }
     const first = new Date(Date.parse(today) - days * time.day).toISOString().slice(0, 10);
     const daily = data.filter(({ date }) => date >= first && date < today)
       .sort((a, b) => b.date.localeCompare(a.date));
@@ -148,6 +159,7 @@ export class Market {
     const estimatedIsk = daily.reduce((total, row) => total + row.average * row.volume, 0);
     return {
       type_id, region_id, freshness, period_start: first, period_end_exclusive: today,
+      ...(cacheable === false && { cacheable: false }),
       days_requested: days, days_reported: daily.length, total_units: volume,
       units_per_reported_day: daily.length ? volume / daily.length : null,
       volume_weighted_price_isk: volume ? Number((estimatedIsk / volume).toFixed(2)) : null,

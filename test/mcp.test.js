@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { characterScopes, compatibilityDate, corporationRolesScope, corporationScopes, corporationWalletScope, time, version } from '../src/config.js';
 import { State } from '../src/state.js';
+import { summarizeHistory } from '../src/market-intelligence.js';
 
 test('discovers and invokes all tools over the real stdio MCP transport', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'eve-mcp-stdio-'));
@@ -30,6 +31,13 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     expires: Date.now() + 15 * time.minute,
   };
   state.set(oldWalletErrorKey, oldWalletError, oldWalletError.expires);
+  const historyExpires = Date.now() + time.day;
+  const daily = Array.from({ length: 14 }, (_, i) => ({
+    date: new Date(Date.now() - (i + 1) * time.day).toISOString().slice(0, 10), volume: 10000, average: 16,
+  }));
+  state.saveMarketHistory(10000002, 35, { type_id: 35, status: 'available', daily, expires: historyExpires,
+    freshness: { fetched_at: new Date().toISOString(), expires_at: new Date(historyExpires).toISOString() },
+    metrics: summarizeHistory(daily, 14), metrics_as_of: new Date().toISOString().slice(0, 10) });
   state.close();
   t.after(() => rmSync(directory, { recursive: true, force: true }));
 
@@ -48,7 +56,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     tool('eve_character_skills', { trade_only: true }),
     tool('eve_character_assets', { location_id: '60003760', rank_by_reference_value: true }),
     tool('eve_value_inventory_item', { type_id: 34, region_id: 10000002, location_id: '60003760' }),
-    tool('eve_value_inventory_item', { type_id: 34, region_id: 10000002, location_id: '60003760', quantity: 101 }),
+    tool('eve_value_inventory_item', { type_id: 34, region_id: 10000002, location_id: 60003760, quantity: 101 }),
     tool('eve_wallet_balance', {}),
     tool('eve_wallet_transactions', { side: 'sell' }),
     tool('eve_wallet_journal', { ref_type: 'transaction_tax' }),
@@ -84,6 +92,14 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     tool('eve_route', { origin_id: 30000142, destination_id: 30002187, preference: 'LessSecure' }),
     tool('eve_route', { origin_id: 30000142, destination_id: 30000142 }),
     tool('eve_route', { origin_id: 30000142, destination_id: 30000001 }),
+    tool('eve_review_orders', { wallet_division: 2, limit: 2, detail: 'summary' }),
+    tool('eve_trading_positions', { wallet_division: 2, include_market_history: false, detail: 'summary' }),
+    tool('eve_trading_portfolio', { wallet_division: 2, detail: 'summary' }),
+    tool('eve_trading_performance', { wallet_division: 2, period: '7d', detail: 'summary' }),
+    tool('eve_trading_brief', { wallet_division: 2, include_opportunities: false }),
+    tool('eve_trading_events', { wallet_division: 2 }),
+    tool('eve_allocate_trading_budget', { wallet_division: 2, budget: 800000, reserve_isk: 200000, max_new_orders: 4 }),
+    tool('eve_trading_performance', { trading_account: 'jita-trading', period: '7d' }),
   ];
   function run(calls) {
     const input = join(directory, 'rpc.in');
@@ -100,7 +116,8 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
         fileURLToPath(new URL('../src/index.js', import.meta.url)),
       ], {
         env: { ...process.env, EVE_ESI_CONTACT: 'test@example.org', EVE_STATE_DIR: directory, EVE_CLIENT_ID: clientId,
-          EVE_CORPORATION_WALLET_DIVISION: '', EVE_MCP_REVISION: 'test-revision' },
+          EVE_CORPORATION_WALLET_DIVISION: '', EVE_MCP_REVISION: 'test-revision',
+          EVE_TRADING_ACCOUNTS: '{"jita-trading":{"character_ids":[123],"corporation_wallet_divisions":[2],"shared_fifo":true}}' },
         stdio: [stdin, stdout, 'inherit'], timeout: 30_000,
       });
       assert.ifError(child.error);
@@ -118,7 +135,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(replies.get(0)?.result?.serverInfo?.name, 'eve-market-mcp');
   assert.equal(replies.get(0)?.result?.serverInfo?.version, version);
   const { tools } = replies.get(2).result;
-  assert.equal(tools.length, 26);
+  assert.equal(tools.length, 29);
   assert.ok(tools.every(({ annotations }) => annotations.readOnlyHint));
   assert.match(tools.find(({ name }) => name === 'eve_market_book').description, /up to 8 item types/);
   const characterTool = tools.find(({ name }) => name === 'eve_list_characters');
@@ -175,6 +192,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(sale.list_at_best_visible_ask.broker_fee_isk, 100);
   assert.equal(sale.list_at_best_visible_ask.net_isk, 331.1);
   assert.match(replies.get(12).result.content[0].text, /100 packaged units/);
+  assert.equal(replies.get(12).result.structuredContent.error_code, 'INSUFFICIENT_INVENTORY');
   assert.equal(resultAt(13).available_isk, 1234567.89);
   assert.deepEqual(resultAt(14).transactions.map((entry) => entry.transaction_id), ['2000']);
   assert.equal(resultAt(14).transactions[0].item_name, 'Tritanium');
@@ -205,7 +223,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(resultAt(23).kills.pod_kills, 2);
   assert.equal(resultAt(24).queues[0].queue[0].skill_id, 3443);
   const firstScan = resultAt(25);
-  const scan = firstScan.items ? firstScan : run([requests[0], requests[1], requests[25]]).get(2).result.structuredContent;
+  const scan = firstScan.items?.length ? firstScan : run([requests[0], requests[1], requests[25]]).get(2).result.structuredContent;
   assert.equal(scan.items[0].type_id, 35);
   assert.equal(scan.items[0].suggested_quantity, 500);
   assert.equal(scan.venue.region_id, 10000002);
@@ -266,6 +284,28 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(resultAt(45).preference, 'LessSecure');
   assert.equal(resultAt(46).jumps, 0);
   assert.equal(replies.get(47).result.structuredContent.error_code, 'ROUTE_UNREACHABLE');
+  assert.equal(resultAt(48).reviews[0].order.order_id, '87656');
+  assert.equal(resultAt(49).positions[0].valuation.listed_liquidation_after_hypothetical_cancellation.status, 'full');
+  assert.equal(resultAt(50).available_isk, corporate.available_isk);
+  assert.equal(resultAt(51).total.net_realized_profit_isk, resultAt(43).total.net_realized_profit_isk);
+  assert.equal(resultAt(52).available_cash_isk, 2500000);
+  assert.ok(resultAt(53).events.some((event) => event.kind === 'sale_executed' && event.transaction_id === '7000'));
+  assert.ok(resultAt(53).events.some((event) => event.kind === 'order_cancelled' && event.transaction_id === null));
+  const firstPlan = resultAt(54);
+  const plan = firstPlan.selected.length ? firstPlan : run([requests[0], requests[1], requests[54]]).get(2).result.structuredContent;
+  assert.ok(plan.total_committed_isk <= 600000);
+  assert.equal(plan.selected[0]?.type_id, 35, JSON.stringify(plan));
+  assert.equal(resultAt(55).wallets.length, 2);
+  assert.equal(resultAt(55).combined_available_cash_isk, 3734567.89);
+  assert.ok(resultAt(55).transactions.some(({ transaction_id, wallet }) => transaction_id === '2000' && wallet.mode === 'personal'));
+  const sizes = [[41, 48], [42, 49], [29, 50], [43, 51]].map(([standard, summary]) => ({
+    tool: requests[standard].params.name, standard: Buffer.byteLength(JSON.stringify(resultAt(standard))),
+    summary: Buffer.byteLength(JSON.stringify(resultAt(summary))),
+  }));
+  assert.ok(sizes.every(({ standard, summary }) => summary < standard));
+  const briefBytes = Buffer.byteLength(JSON.stringify(resultAt(52)));
+  assert.ok(briefBytes < 15_000);
+  if (process.env.EVE_MCP_REPORT) console.log({ sizes, brief_bytes: briefBytes });
 
   const reopened = new State(directory);
   try {
@@ -274,6 +314,8 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     assert.equal(reopened.history(`${clientId}:123`, 'journal').length, 2);
     assert.equal(reopened.history(`${clientId}:corporation:90000001:2`, 'transaction').length, 2);
     assert.equal(reopened.history(`${clientId}:corporation:90000001:2`, 'journal').length, 1);
+    assert.ok(reopened.marketHistoryEntry(10000002, 35));
+    assert.ok(reopened.tradingObservationCounts().portfolio_snapshot >= 2);
   } finally {
     reopened.close();
   }

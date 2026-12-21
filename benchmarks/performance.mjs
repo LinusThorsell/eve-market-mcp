@@ -53,13 +53,14 @@ async function regional(pages) {
   }
 }
 
-async function composite() {
+async function composite(withBrief = false) {
   const account = { id: '123', name: 'Benchmark', corporation_id: 90000001, wallet_division: 5 };
   const venue = { location_id: '60003760', region_id: 10000002, system_id: 30000142 };
   const freshness = { fetched_at: new Date().toISOString() };
   const active = Array.from({ length: 12 }, (_, i) => ({ ...venue, type_id: i + 1, order_id: String(100 + i),
     volume_remain: 5, volume_total: 5, price: 1000, issued: freshness.fetched_at, is_buy_order: false }));
-  const records = { transactions: [], journal: [] };
+  const records = { transactions: withBrief ? active.map((row, i) => ({ transaction_id: String(1000 + i),
+    type_id: row.type_id, date: freshness.fetched_at, is_buy: true, is_personal: true, quantity: 5, unit_price: 400 })) : [], journal: [] };
   const wait = async (result) => {
     await sleep(20);
     return result;
@@ -68,6 +69,7 @@ async function composite() {
     station: () => wait(venue),
     itemNames: (ids) => wait({ names: new Map(ids.map((id) => [id, String(id)])), error: null }),
     withItemNames: (rows) => wait({ rows, error: null }),
+    get: () => wait({ data: [], freshness }),
   };
   const market = new Market(null, null, universe, null);
   market.characterOrders = (who) => wait({ data: who.corporation_id ? active : [], freshness });
@@ -75,15 +77,30 @@ async function composite() {
   market.regionBook = (type) => wait({ data: [active[type - 1], { ...active[type - 1], order_id: '999', price: 990 }], freshness });
   const wallet = {
     usesCorporation: () => true, account: (input) => wait(input.wallet === 'personal' ? { id: account.id } : account),
-    sso: { session() {} }, store: { history: () => [] }, records: () => records, personalRecords: () => null,
+    sso: { session: () => account }, store: { history: () => [], get: () => null, observeInventory() {}, hasHistory: () => true },
+    records: () => records, personalRecords: () => null,
     accountBalance: () => wait({ available_isk: 10_000, freshness }),
     syncTransactions: () => wait({ freshness, next_from_id: null }), syncJournal: () => wait(freshness),
+    list: () => wait({ transactions: records.transactions.slice(0, 8), freshness }),
   };
   const character = {
     fetchTradingAssets: () => wait({ data: [], freshness }),
     fees: () => wait({ sales_tax_percent: 5, broker_percent: 2, relist_discount_percent: 50 }),
+    skills: () => wait({ market_order_slots: { used: 12, maximum: 31, available: 19 } }),
   };
   const portfolio = new Portfolio(wallet, market, character, universe);
+  if (withBrief) {
+    const { TradingWorkflow } = await load('trading-workflow');
+    const scanner = { market, scan: () => wait({ status: 'complete', market_freshness: freshness,
+      items: active.slice(0, 4).map(({ type_id }) => ({ type_id, name: String(type_id), suggested_quantity: 5, maximum_total_committed_isk: 2200,
+        net_profit_isk: 100, warnings: [], scenarios: { pessimistic: { net_profit_isk: 30 } } })) }) };
+    const workflow = new TradingWorkflow(portfolio, scanner, wallet, character);
+    const started = performance.now();
+    const brief = await workflow.brief();
+    if (brief.warnings.length) throw new Error(JSON.stringify(brief.warnings));
+    return { active_orders: active.length, brief_bytes: Buffer.byteLength(JSON.stringify(brief)),
+      brief_ms: +(performance.now() - started).toFixed(2) };
+  }
   const variants = {
     review_orders: () => portfolio.reviewOrders({ limit: 12, include_profitability: true, include_market_history: true }),
     trading_positions: () => portfolio.positions({ limit: 12 }),
@@ -104,4 +121,5 @@ async function composite() {
   return results;
 }
 
-console.log(JSON.stringify(mode === 'composite' ? await composite() : await regional(Number(pageOption)), null, 2));
+console.log(JSON.stringify(mode === 'composite' || mode === 'brief'
+  ? await composite(mode === 'brief') : await regional(Number(pageOption)), null, 2));

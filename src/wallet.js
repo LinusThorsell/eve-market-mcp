@@ -110,7 +110,8 @@ export class Wallet {
         cursor = undefined;
         break;
       }
-      const entries = result.data.map((trade) => [String(trade.transaction_id), trade]);
+      const observed = new Date().toISOString();
+      const entries = result.data.map((trade) => [String(trade.transaction_id), { ...trade, first_observed_at: observed }]);
       this.sso.session(options.requiredScope, character.id);
       const overlap = this.store.hasAllHistory(owner, 'transaction', entries) || this.store.transaction(() => {
         this.sso.session(options.requiredScope, character.id);

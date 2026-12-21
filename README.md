@@ -123,6 +123,9 @@ Use a Secure MCP Tunnel in a personal workspace where you control who can invoke
 | `eve_trading_positions` | Paged item positions across stock, deliveries, and active orders with a selected station’s quotes |
 | `eve_trading_performance` | Retained gross and net results by UTC day, week, or month, with known-capital efficiency |
 | `eve_scan_market` | Station-trading candidates from one region’s cached order book, ranked with fees, regional history, budget, and current exposure |
+| `eve_trading_brief` | Compact trading session overview with cash, escrow, slots, executions, risk, order economics, and available opportunities |
+| `eve_trading_events` | Chronological wallet executions and retained order, inventory and quote observations with a resume cursor |
+| `eve_allocate_trading_budget` | Hypothetical plan that shares cash, sell-fee reserves and visible slots across ranked opportunities |
 | `eve_market_scan_status` | Local progress and freshness for the last complete regional snapshot |
 | `eve_health` | Local server, cache, database, queue, rate-limit and request timing diagnostics |
 | `eve_trade_profitability` | Fee-adjusted profit, ROI, break-even price, and maximum profitable purchase tick |
@@ -205,6 +208,24 @@ The corporation portfolio includes personal hangar stock and packaged stock in c
 The portfolio reserves remaining FIFO lots for visible sell listings in listing order before valuing unlisted inventory. It shows gross matched profit, allocated acquisition and sale fees, observed sales taxes, and relist fees separately. Explicit journal associations take precedence. Inferred matches require a unique nearby tax or listing event. Ambiguous charges remain unallocated. Net realized profit is present when the matched sales have sufficient fee and basis evidence. The provisional net after allocated fees and the confidence fields describe incomplete cases. Wallet reconciliation compares balance and journal snapshots and reports their separate event and fetch times.
 
 Bulk order review pages through order IDs before sorting each page by price competitiveness. Follow `next_offset` when filtering or when the upstream work exceeds the time allotted to a batch. For percentage arguments ending in `_percent`, enter `2` for 2%. For ratios such as `min_net_roi`, enter `0.12` for 12%.
+
+## Trading intelligence
+
+Start with `eve_trading_brief` for a daily summary. Use the order IDs with `eve_review_order` for individual economics, `eve_scan_market` for ranked candidates, and `eve_allocate_trading_budget` to fit several ideas into one cash and slot budget. Summary detail is available on the review, portfolio, positions and performance tools. Use `detail: "full"` for retained evidence. Prices and amounts use ISK, fee percentage arguments use percentage points, and ROI inputs use fractions.
+
+The scanner ranks by the historical base case, using the lower of the regional median execution price and a competitive local sell price. It also reports pessimistic, optimistic and visible-depth liquidation scenarios. A proposed listing plan is funded only when the acquisition, buy broker fee and largest projected new sell broker fee all fit. The index enriches likely candidates and active positions in the background. If a scan shows `enriching_index`, results cover the currently enriched items. Start a fresh scan for a new ranking or pass `next_cursor` with the same wallet to page the original ranking for 15 minutes.
+
+The scanner’s `watchlist` shows up to five otherwise eligible products whose proposed ask is more than 40% above the regional historical median, whose ask-based scenario is profitable, and which fail the base-case profitability or historical price-deviation filter. It shows the regional evidence, all three profit scenarios at the same quantity, and the reason for exclusion. Budget allocation uses the ranked `items` list.
+
+Named profiles are optional. Set `EVE_TRADING_ACCOUNTS` to a JSON object in your environment file to use `trading_account` with `eve_trading_brief` or `eve_trading_performance`. The latter returns the profile’s combined transaction ledger and fee coverage. Update the character ID and corporation divisions to match your setup.
+
+```dotenv
+EVE_TRADING_ACCOUNTS={"jita-trading":{"character_ids":[123456789],"include_personal_wallet":true,"corporation_wallet_divisions":[5],"reference_station":"Jita","shared_fifo":true,"funding_type_ids":[44992]}}
+```
+
+By default each wallet has its own FIFO pool. Set `shared_fifo` when the selected wallets trade the same physical stock and accept estimated cross-wallet attribution. `funding_type_ids` and `excluded_type_ids` exclude those items from scoped trading results while keeping the executions visible. Optional `journal_classifications` maps specific ESI journal reference types to user-defined classifications. Wallet movements without enough information remain unclassified. The brief identifies the reference wallet for single-wallet inventory, order and budget views.
+
+After updating the Docker deployment, open the MCP connection in ChatGPT Plugins, select **Refresh**, then start a new conversation and check `eve_health`. [ChatGPT metadata refresh](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata)
 
 ## ESI safeguards
 

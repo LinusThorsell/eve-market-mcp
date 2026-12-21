@@ -3,7 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { Character } from './character.js';
-import { compatibilityDate, config, name, scope, UserError, version } from './config.js';
+import { compatibilityDate, config, name, scope, time, UserError, version } from './config.js';
 import { Esi } from './esi.js';
 import { Market } from './market.js';
 import { Metrics } from './metrics.js';
@@ -13,6 +13,10 @@ import { Sso } from './sso.js';
 import { StaticData } from './static-data.js';
 import { State } from './state.js';
 import { profitability } from './trade-math.js';
+import { compact, compactReview } from './detail.js';
+import { TradingEvents } from './trading-events.js';
+import { TradingWorkflow } from './trading-workflow.js';
+import { TradingScope, tradingProfiles } from './trading-scope.js';
 import { TradeTracking } from './tracking.js';
 import { Universe } from './universe.js';
 import { Wallet } from './wallet.js';
@@ -28,6 +32,10 @@ const queryName = z.string().trim().min(1).max(100);
 const timestamp = z.union([z.iso.datetime({ offset: true }), z.iso.date()]).optional().describe('Start of reporting period in ISO format.');
 const page = { limit: z.int().min(1).max(100).optional(), offset: z.int().min(0).optional() };
 const rate = z.number().min(0).max(100);
+const detail = z.enum(['summary', 'standard', 'full']).optional()
+  .describe('Summary keeps actionable metrics and uncertainty. Standard preserves the existing response. Full includes detailed evidence where available.');
+const tradingAccount = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/).optional()
+  .describe('Use a named server-configured trading profile instead of a single wallet.');
 const walletSelection = {
   character_id: characterId,
   wallet: z.enum(['personal', 'corporation']).optional().describe('Defaults to the configured corporation wallet when a default division is set, otherwise personal.'),
@@ -42,6 +50,7 @@ function addTool(server, name, description, inputSchema, handle) {
       const data = await handle(input);
       const serializationStarted = performance.now();
       const text = JSON.stringify(data);
+      metrics.responseSize(name, input.detail ?? 'standard', Buffer.byteLength(text));
       metrics.record('tool_serialization', serializationStarted);
       return { content: [{ type: 'text', text }], structuredContent: data };
     } catch (error) {
@@ -59,7 +68,10 @@ function addTool(server, name, description, inputSchema, handle) {
   }));
 }
 
-function createServer({ market, character, wallet, portfolio, scanner, universe, sso, esi, store }) {
+function createServer({ market, character, wallet, portfolio, scanner, universe, sso, esi, store, profiles }) {
+  const tradingScope = new TradingScope(profiles, wallet, universe);
+  const workflow = new TradingWorkflow(portfolio, scanner, wallet, character, tradingScope);
+  const events = new TradingEvents(wallet, market, universe);
   const server = new McpServer({ name, version }, {
     instructions: 'EVE Online read-only market assistant. Cite each result’s data source and freshness timestamps when available. A regional spread does not imply a fill or a profit. Account for location, range, minimum volume, fees, taxes, and market history when making trading suggestions.',
   });
@@ -95,18 +107,19 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
   }, async (input) => market.orders(input, wallet.usesCorporation(input) ? await wallet.account(input) : sso.session(scope, input.character_id)));
   addTool(server, 'eve_review_order', 'Compare an active order with visible competitors, calculate the next price tick and estimate the relisting fee.', {
     order_id: longId.describe('Order ID as a decimal string from eve_character_orders.'),
-    ...walletSelection, broker_fee_percent: rate.optional().describe('All-in market-window broker rate for a custom venue.'),
+    ...walletSelection, detail, broker_fee_percent: rate.optional().describe('All-in market-window broker rate for a custom venue.'),
   }, async (input) => {
-    const account = wallet.usesCorporation(input) ? await wallet.account(input) : sso.session(scope, input.character_id);
-    return market.review(input.order_id, account, (location_id, character_id) => character.fees({ location_id, character_id, broker_fee_percent: input.broker_fee_percent }));
+    const review = await portfolio.reviewOrders({ ...input, include_market_history: input.detail === 'full' });
+    return input.detail === 'summary' ? compactReview(review) : review;
   });
   addTool(server, 'eve_review_orders', 'Review active orders in a stable page. Shares market books and fee inputs, excludes your own orders, and reports price competition, repricing costs and partial results.', {
-    ...walletSelection, only_noncompetitive: z.boolean().optional().describe('Hide price-competitive orders after examining the page. Unverified orders remain visible.'),
+    ...walletSelection, detail, only_noncompetitive: z.boolean().optional().describe('Hide price-competitive orders after examining the page. Unverified orders remain visible.'),
     include_profitability: z.boolean().optional(), include_market_history: z.boolean().optional(),
     limit: z.int().min(1).max(50).optional().describe('Maximum orders examined per page, default 25.'),
     offset: z.int().min(0).optional().describe('Use next_offset from the previous page.'),
     broker_fee_percent: rate.optional().describe('All-in broker rate in percentage points, e.g. 2 for 2%.'),
-  }, (input) => portfolio.reviewOrders(input));
+  }, async (input) => compact('reviews', await portfolio.reviewOrders({ ...input,
+    include_market_history: input.include_market_history ?? input.detail === 'full' }), input.detail));
   addTool(server, 'eve_character_skills', 'Read the authorized character’s trained and active skill levels. Includes the sales tax, NPC broker rate at neutral standings, and relist discount based on active skills.', {
     trade_only: z.boolean().optional().describe('Show fee and market-order capacity skills.'), character_id: characterId,
     skill_id: id.optional().describe('Specific skill type ID.'),
@@ -123,7 +136,8 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
   addTool(server, 'eve_value_inventory_item', 'Estimate after-tax ISK from packaged stock in personal hangars or corporation Market Deliveries. Compares eligible bid depth with listing at the best local ask. INSUFFICIENT_INVENTORY reports the available quantity at the requested location.', {
     type_id: itemId, ...walletSelection,
     region_id: region.describe('Region that contains the specified market location.'),
-    location_id: longId.describe('Exact market location with the inventory. Use the decimal string from eve_character_assets.'),
+    location_id: z.union([longId, z.int().positive()]).transform(String)
+      .describe('Exact market location with the inventory. Use a decimal string for IDs outside the safe integer range.'),
     quantity: id.optional().describe('Number of units to value. Defaults to all available packaged stock at that location.'),
     faction_standing: z.number().min(-10).max(10).optional().describe('Raw faction standing for NPC broker fees. Defaults to zero.'),
     corporation_standing: z.number().min(-10).max(10).optional().describe('Raw station-owner corporation standing for NPC broker fees. Defaults to zero.'),
@@ -138,31 +152,55 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
     ...walletSelection, ref_type: z.string().trim().min(1).max(64).optional(), since: timestamp, ...page,
   }, (input) => wallet.list('journal', input));
   addTool(server, 'eve_trading_portfolio', 'Reconstruct a character’s trading portfolio from live balances, retained wallet records, active and historical orders, and inventory. Defaults to the last 24 hours for realized results and changes.', {
-    ...walletSelection, since: timestamp, history_pages: z.int().min(1).max(8).optional().describe('Maximum transaction sync pages, default 2.'),
+    ...walletSelection, detail, since: timestamp, history_pages: z.int().min(1).max(8).optional().describe('Maximum transaction sync pages, default 2.'),
     limit: z.int().min(1).max(40).optional().describe('Maximum rows in each summary, default 10.'),
     include_personal_cost_basis: z.boolean().optional().describe('In corporation mode, reconcile the selected division and personal wallet as one FIFO inventory. Defaults to true for shared stock.'),
-  }, (input) => portfolio.summarize(input));
+  }, async (input) => compact('portfolio', await portfolio.summarize(input), input.detail));
   addTool(server, 'eve_trading_positions', 'Consolidate personal hangar stock, authorized corporation Market Deliveries, active buy and sell orders, and retained performance per item. Market quotes use one reference station. Cash, escrow, acquisition cost and proceeds are separate.', {
-    ...walletSelection, station: station.optional().describe('Reference NPC station, default Jita.'),
+    ...walletSelection, detail, station: station.optional().describe('Reference NPC station, default Jita.'),
     include_market_history: z.boolean().optional().describe('Include regional volume, default true.'),
     limit: z.int().min(1).max(25).optional().describe('Maximum item types per page, default 10.'),
     offset: z.int().min(0).optional().describe('Use next_offset from the previous page.'),
-  }, (input) => portfolio.positions(input));
+  }, async (input) => compact('positions', await portfolio.positions(input), input.detail));
   addTool(server, 'eve_trading_performance', 'Summarize retained market executions, journal charges and FIFO profitability by UTC day, week or month. ROI is a fraction. Incomplete fee attribution is visible.', {
-    ...walletSelection, period: z.string().regex(/^(?:[1-9]\d?|[1-3]\d{2})d$/).optional().describe('Lookback in days from 1d to 399d, default 30d.'),
+    ...walletSelection, trading_account: tradingAccount, detail, period: z.string().regex(/^(?:[1-9]\d?|[1-3]\d{2})d$/).optional().describe('Lookback in days from 1d to 399d, default 30d.'),
     group_by: z.enum(['day', 'week', 'month']).optional().describe('UTC grouping, default day.'),
     include_products: z.boolean().optional(), history_pages: z.int().min(1).max(8).optional().describe('Maximum transaction sync pages, default 2.'),
-  }, (input) => portfolio.performance(input));
-  addTool(server, 'eve_scan_market', 'Screen one regional book for station trading opportunities using skill-adjusted fees, budget, regional history, competition and existing positions. A cold book can take several minutes to collect; call again if loading.', {
+  }, async (input) => input.trading_account ? tradingScope.report({ ...input,
+    since: new Date(Date.now() - Number((input.period ?? '30d').slice(0, -1)) * time.day).toISOString(),
+  }) : compact('performance', await portfolio.performance(input), input.detail));
+  addTool(server, 'eve_scan_market', 'Rank station opportunities with retained regional history, eligible bids and skill-adjusted fees. Top-level profitability uses the historical base case. A separate watchlist shows unusual asks excluded by historical price or base-case filters. A cold index enriches in the background. Use next_cursor with the same wallet to page the pinned ranking.', {
     ...walletSelection, station: station.optional(), region_id: region.optional(), budget: z.number().positive().optional(),
-    min_net_roi: z.number().min(0).optional().describe('Net return as a fraction, for example 0.10 for 10%.'),
-    min_daily_volume: z.number().min(0).optional(), max_unit_price: z.number().positive().optional(),
+    min_net_roi: z.number().min(0).optional().describe('Minimum base-case net return as a fraction, for example 0.10 for 10%.'),
+    min_daily_volume: z.number().min(0).optional(), min_median_daily_volume: z.number().min(0).optional(),
+    min_days_with_activity: z.int().min(1).max(90).optional(),
+    min_unit_price: z.number().min(0).optional(), max_unit_price: z.number().positive().optional(),
+    min_net_profit_isk: z.number().nonnegative().optional(), max_price_volatility_percent: z.number().nonnegative().optional(),
+    max_history_deviation_percent: z.number().nonnegative().optional(), max_item_capital_isk: z.number().positive().optional(),
+    include_category_ids: z.array(id).max(30).optional(), exclude_category_ids: z.array(id).max(30).optional(),
+    include_market_group_ids: z.array(id).max(30).optional(), exclude_market_group_ids: z.array(id).max(30).optional(),
     history_days: z.int().min(1).max(90).optional(), exclude_existing_positions: z.boolean().optional(),
-    limit: z.int().min(1).max(25).optional(), candidate_offset: z.int().min(0).optional(),
+    limit: z.int().min(1).max(25).optional(), candidate_offset: z.int().min(0).optional().describe('Legacy offset into a newly ranked list. Prefer cursor.'),
+    cursor: z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.\d{1,8}$/).optional()
+      .describe('Resume a pinned ranking with the original wallet, ignoring other scan filters. Expires in 15 minutes.'),
   }, (input) => scanner.scan(input));
   addTool(server, 'eve_market_scan_status', 'Read regional market collection progress and last complete snapshot freshness without contacting ESI.', {
     region_id: regionId,
-  }, ({ region_id }) => market.scanStatus(region_id));
+  }, ({ region_id = 10000002 }) => ({ ...market.scanStatus(region_id), intelligence: scanner.index.status(region_id) }));
+  addTool(server, 'eve_trading_brief', 'Summarize funds, slots, wallet executions, portfolio risk and orders needing attention. Opportunities can finish in the background. Defaults to summary detail and the last 24 hours.', {
+    ...walletSelection, trading_account: tradingAccount, station: station.optional(), detail,
+    period: z.string().regex(/^(?:[1-9]\d?)(?:h|d)$/).optional(),
+    include_personal: z.boolean().optional(), include_order_review: z.boolean().optional(), include_opportunities: z.boolean().optional(),
+  }, (input) => workflow.brief(input));
+  addTool(server, 'eve_trading_events', 'Read observed wallet executions and retained order events in ascending observation order. Use the same wallet with next_cursor to continue. Order reductions and terminal states are reported separately from executions.', {
+    ...walletSelection, since: timestamp, cursor: z.uuid().optional(), detail, limit: z.int().min(1).max(100).optional(),
+  }, (input) => events.list(input));
+  addTool(server, 'eve_allocate_trading_budget', 'Build one hypothetical station trading plan with a shared cash cap, future broker-fee reserves and visible order slots. Reserve is included within the budget cap. Each position reserves two slots.', {
+    ...walletSelection, station: station.optional(), budget: z.number().positive().optional(),
+    reserve_isk: z.number().nonnegative().optional(), max_position_share: z.number().positive().max(1).optional(),
+    max_new_orders: z.int().min(0).max(50).optional(), min_net_roi: z.number().nonnegative().optional(),
+    risk_profile: z.enum(['conservative', 'balanced', 'aggressive']).optional(),
+  }, (input) => workflow.allocate(input));
   addTool(server, 'eve_health', 'Read local server, cache, request queue and regional job diagnostics. Includes server-side latency without the tunnel round trip.', {}, () => {
     const guard = store.get('guard:esi');
     return { version, revision: process.env.EVE_MCP_REVISION || null, esi_compatibility_date: compatibilityDate,
@@ -171,6 +209,10 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
       static_data_source: 'CCP Static Data /tranquility/latest/', static_data_release: universe.staticData.release ?? null,
       authenticated_character_count: sso.characters().filter((saved) => !saved.reauthorization_required).length,
       queues: store.queueLengths(Date.now()), regional_jobs: store.regionalJobIds().map((id) => market.scanStatus(id)),
+      market_intelligence: [...new Set([...store.marketIndexRegions(), ...store.regionalJobIds()])].map((id) => scanner.index.status(id)),
+      latest_scan_rejections: scanner.lastRejections ?? null,
+      trading_tracking: store.get('trade-tracking:status') ?? null,
+      retained_trading_event_observations: store.tradingObservationCounts(),
       esi_rate_limit: esi.lastLimits ?? null,
       esi_rate_limit_buckets: Object.fromEntries(esi.rateBuckets),
       esi_guard: { blocked: guard?.until === null || guard?.until > Date.now(), retry_at: guard?.until > Date.now() ? new Date(guard.until).toISOString() : null },
@@ -261,9 +303,10 @@ async function main() {
   const character = new Character(esi, sso, market, universe, wallet);
   const portfolio = new Portfolio(wallet, market, character, universe);
   const scanner = new Scanner(market, character, wallet, universe);
-  const server = createServer({ market, character, wallet, portfolio, scanner, universe, sso, esi, store });
+  const profiles = tradingProfiles(process.env.EVE_TRADING_ACCOUNTS);
+  const server = createServer({ market, character, wallet, portfolio, scanner, universe, sso, esi, store, profiles });
   await server.connect(new StdioServerTransport());
-  if (settings.trackTrades) new TradeTracking(wallet, market, store).start();
+  if (settings.trackTrades) new TradeTracking(wallet, market, store, portfolio, profiles).start();
 }
 
 main().catch((error) => {

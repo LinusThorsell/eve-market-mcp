@@ -104,6 +104,7 @@ function priceFees(transactions, journal, since, orderRows, characterId) {
   const index = orderIndex(orderRows ?? []);
   const tradeFees = new Map();
   const orderFees = new Map();
+  const relistingByOrder = new Map();
   const charges = [];
   const period = { broker_fees_isk: 0, sales_taxes_isk: 0, provider_fees_isk: 0, net_escrow_movements_isk: 0,
     identified_relisting_fees_isk: 0, unallocated_fees_isk: 0, unallocated_fee_count: 0, unknown_fee_amount_count: 0 };
@@ -130,6 +131,7 @@ function priceFees(transactions, journal, since, orderRows, characterId) {
     const inferredOrder = !linkedTrade && !linkedOrder && !entry.context_id ? listingOrder(entry, index.orders, characterId) : null;
     const order = linkedOrder ?? inferredOrder;
     const trade = linkedTrade ?? inferredTrade;
+    if (linkedOrder && fee.relist) relistingByOrder.set(linkedOrder.id, (relistingByOrder.get(linkedOrder.id) ?? 0) + fee.amount);
     let orderUnits = order?.first.volume_total;
     if (order && fee.relist) {
       orderUnits = order.observations.reduce((remaining, row) =>
@@ -148,7 +150,7 @@ function priceFees(transactions, journal, since, orderRows, characterId) {
       charges.push({ date: entry.date, field, amount: isk(fee.amount), is_relisting: fee.relist });
     }
   }
-  return { index, tradeFees, orderFees, charges, fees: Object.fromEntries(Object.entries(period)
+  return { index, tradeFees, orderFees, relistingByOrder, charges, fees: Object.fromEntries(Object.entries(period)
     .map(([key, value]) => [key, key.endsWith('_isk') ? isk(value) : value])) };
 }
 
@@ -235,6 +237,7 @@ export function summarizeSales(rows, unallocated = false) {
 export function reconcile(transactions, journal, since, personalRecords, options = {}) {
   const primary = uniqueBy(transactions.filter(validTrade), ({ transaction_id }) => transaction_id);
   const main = priceFees(primary, journal, since, options.orders, options.characterId);
+  const sourceModels = [{ wallet: options.wallet ?? 'selected', model: main }];
   let unallocated = main.fees.unallocated_fee_count > 0;
   let stream = primary.map((trade) => ({ trade, model: main, wallet: options.wallet ?? 'selected', report: true }));
   if (personalRecords) {
@@ -243,6 +246,13 @@ export function reconcile(transactions, journal, since, personalRecords, options
     const extra = priceFees(personal, personalRecords.journal, since, options.personalOrders, options.characterId);
     unallocated ||= extra.fees.unallocated_fee_count > 0;
     stream = stream.concat(personal.map((trade) => ({ trade, model: extra, wallet: { mode: 'personal', attribution: 'Character wallet activity' }, report: false })));
+  }
+  for (const source of options.additionalSources ?? []) {
+    const valid = uniqueBy(source.transactions.filter(validTrade), ({ transaction_id }) => transaction_id);
+    const model = priceFees(valid, source.journal, since, source.orders, source.characterId);
+    unallocated ||= model.fees.unallocated_fee_count > 0;
+    stream.push(...valid.map((trade) => ({ trade, model, wallet: source.wallet, report: true })));
+    sourceModels.push({ wallet: source.wallet, model });
   }
   const pools = new Map();
   const sales = [];
@@ -276,9 +286,12 @@ export function reconcile(transactions, journal, since, personalRecords, options
       matched_sales_fees_isk: isk((fees.commission + fees.tax + fees.relist) * fraction),
       gross_realized_profit_isk: fraction ? isk(gross) : null, allocated_acquisition_fees_isk: isk(totals.fees),
       allocated_sale_fees_isk: isk(fees.commission * fraction), sales_taxes_isk: isk(fees.tax * fraction),
+      observed_transaction_tax_isk: fees.taxObserved ? isk(fees.tax) : null,
+      observed_sale_charges_isk: fees.taxObserved || fees.commissionObserved ? isk(fees.tax + fees.commission + fees.relist) : null,
       allocated_relisting_fees_isk: isk(totals.relist + fees.relist * fraction), net_after_allocated_fees_isk: fraction ? isk(net) : null,
       tax_observed: fees.taxObserved, fees_complete: fees.commissionObserved && used.lots.every((lot) => lot.fees_complete),
-      cost_basis_confidence: !fraction ? 'unknown' : used.remaining ? 'partial' : personalRecords || fees.inferred || used.lots.some((lot) => lot.confidence !== 'exact') ? 'estimated' : 'exact',
+      cost_basis_confidence: !fraction ? 'unknown' : used.remaining ? 'partial' : personalRecords || options.additionalSources?.length
+        || fees.inferred || used.lots.some((lot) => lot.confidence !== 'exact') ? 'estimated' : 'exact',
       holding_unit_seconds: used.lots.reduce((sum, lot) => sum + lot.quantity * (Date.parse(trade.date) - Date.parse(lot.date)) / time.second, 0) });
   }
   let terminalCharges = 0;
@@ -299,6 +312,8 @@ export function reconcile(transactions, journal, since, personalRecords, options
   for (const pool of lots.values()) for (const lot of pool) capitalDays += capitalFor(lot, now);
   return { products: rollupSales(sales, unallocated), sales, lots, unallocated, known_inventory_isk_days: isk(capitalDays),
     order_fee_balance: new Map([...deferredByOrder].map(([id, value]) => [id, isk(value)])),
+    order_relisting_paid: new Map([...main.relistingByOrder].map(([id, value]) => [id, isk(value)])),
+    ...(options.additionalSources && { source_fees: sourceModels.map(({ wallet, model }) => ({ wallet, fees: model.fees })) }),
     journal_charges: main.charges,
     fees: { ...main.fees, unrecovered_terminal_order_fees_isk: isk(terminalCharges), deferred_order_fees_isk: isk(deferredCharges) } };
 }

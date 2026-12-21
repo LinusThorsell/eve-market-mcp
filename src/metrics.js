@@ -5,6 +5,7 @@ export class Metrics {
     this.samples = new Map();
     this.errors = new Map();
     this.counters = new Map();
+    this.sizes = new Map();
     this.tool = new AsyncLocalStorage();
     this.cache = { esi: { hits: 0, misses: 0 }, static: { hits: 0, misses: 0 } };
   }
@@ -39,6 +40,12 @@ export class Metrics {
     this.samples.set(stage, values);
   }
 
+  responseSize(tool, detail, bytes) {
+    const key = `${tool}:${detail}`;
+    const previous = this.sizes.get(key) ?? { samples: 0, bytes: 0, max: 0 };
+    this.sizes.set(key, { samples: previous.samples + 1, bytes: previous.bytes + bytes, max: Math.max(previous.max, bytes) });
+  }
+
   error(code, traceId) {
     this.errors.set(code, { count: (this.errors.get(code)?.count ?? 0) + 1,
       last_at: new Date().toISOString(), ...(traceId ? { trace_id: traceId } : {}) });
@@ -47,6 +54,8 @@ export class Metrics {
   report() {
     return {
       counters: Object.fromEntries(this.counters),
+      response_bytes: Object.fromEntries([...this.sizes].map(([key, { samples, bytes, max }]) =>
+        [key, { samples, mean: Math.round(bytes / samples), max }])),
       cache: Object.fromEntries(Object.entries(this.cache).map(([source, { hits, misses }]) =>
         [source, { hits, misses, hit_rate: hits + misses ? hits / (hits + misses) : null }])),
       latency_ms: Object.fromEntries([...this.samples].map(([stage, values]) => {

@@ -3,12 +3,12 @@ import { closeSync, constants, lstatSync, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { time, UserError } from './config.js';
+import { compatibilityDate, time, UserError } from './config.js';
 
 const esiConcurrency = 6;
 const backgroundConcurrency = 4;
 export const esiStartInterval = 300;
-const publicKey = (key) => key.startsWith('public:') || key.startsWith('sde:');
+const publicKey = (key) => key.startsWith('public:') || key.startsWith('sde:') || key.startsWith('market-index:');
 
 function openDatabase(directory, name, synchronous) {
   const path = join(directory, name);
@@ -50,6 +50,10 @@ export class State {
       CREATE TABLE IF NOT EXISTS request_pace (id INTEGER PRIMARY KEY, global_at INTEGER NOT NULL, history_at INTEGER NOT NULL);
       INSERT OR IGNORE INTO request_pace VALUES (1, 0, 0);
       CREATE TABLE IF NOT EXISTS static_lease (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS market_history_index (
+        region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, expires INTEGER NOT NULL, fresh_until INTEGER NOT NULL,
+        status TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (region_id, type_id)
+      );
     `);
     this.db.exec(`
       PRAGMA secure_delete = ON;
@@ -60,6 +64,8 @@ export class State {
         owner TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL,
         PRIMARY KEY (owner, kind, id)
       );
+      CREATE INDEX IF NOT EXISTS trading_observations ON trade_history(kind)
+        WHERE kind IN ('competition', 'portfolio_snapshot', 'inventory_observation', 'quote_observation');
     `);
     for (const db of [this.db, this.cacheDb]) {
       db.prepare('DELETE FROM state WHERE expires > 0 AND expires < ?').run(Date.now() - 30 * time.day);
@@ -212,6 +218,49 @@ export class State {
       .map(({ key }) => Number(key.slice('market-scan:job:'.length)));
   }
 
+  marketHistoryCoverage(region) {
+    return this.cacheDb.prepare('SELECT type_id, expires, fresh_until, status FROM market_history_index WHERE region_id = ?').all(region);
+  }
+
+  marketHistoryCacheKeys(region, after) {
+    const prefix = `public:${compatibilityDate}:/markets/${region}/history/?type_id=`;
+    const select = (db) => db.prepare("SELECT key FROM state WHERE key > ? AND key < ? AND key GLOB '*[0-9]' ORDER BY key LIMIT 96")
+      .all(after || prefix, prefix + '\uffff');
+    return [...new Set([this.cacheDb, this.db].flatMap((db) => select(db).map(({ key }) => key)))]
+      .filter((key) => key.startsWith(prefix) && /^\d+$/.test(key.slice(prefix.length))).sort().slice(0, 96);
+  }
+
+  marketHistoryEntries(region, types) {
+    return this.cacheDb.prepare(`SELECT h.value FROM json_each(?) ids JOIN market_history_index h ON h.type_id = ids.value
+      WHERE h.region_id = ? AND h.status = 'available'`).all(JSON.stringify(types), region).map(({ value }) => JSON.parse(value));
+  }
+
+  marketHistoryEntry(region, type) {
+    const row = this.cacheDb.prepare('SELECT value FROM market_history_index WHERE region_id = ? AND type_id = ?').get(region, type);
+    return row && JSON.parse(row.value);
+  }
+
+  saveMarketHistory(region, type, entry) {
+    this.cacheDb.prepare(`INSERT INTO market_history_index VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(region_id, type_id) DO UPDATE SET expires = excluded.expires, fresh_until = excluded.fresh_until,
+        status = excluded.status, value = excluded.value
+      WHERE excluded.expires >= market_history_index.expires AND excluded.value <> market_history_index.value`)
+      .run(region, type, entry.expires, Date.parse(entry.freshness?.expires_at) || 0, entry.status, JSON.stringify(entry));
+  }
+
+  marketIndexRegions() {
+    return this.cacheDb.prepare('SELECT DISTINCT region_id FROM market_history_index').all().map(({ region_id }) => region_id);
+  }
+
+  marketIndexLease(region, job, now) {
+    return this.transaction(() => {
+      const current = this.get(`market-index:job:${region}`);
+      if (current?.lease_until > now || current?.retry_until > now) return false;
+      this.set(`market-index:job:${region}`, job, now + time.day);
+      return true;
+    }, this.cacheDb);
+  }
+
   pruneRegionalSnapshots(now) {
     this.db.prepare("DELETE FROM state WHERE key GLOB 'market-scan:snapshot*' AND expires <= ?").run(now);
   }
@@ -238,16 +287,77 @@ export class State {
     return Boolean(this.db.prepare('SELECT 1 FROM trade_history WHERE owner = ? AND kind = ? AND id = ?').get(owner, kind, id));
   }
 
+  tradingObservationCounts() {
+    return Object.fromEntries(this.db.prepare(`SELECT kind, COUNT(*) AS count FROM trade_history
+      WHERE kind IN ('competition', 'portfolio_snapshot', 'inventory_observation', 'quote_observation') GROUP BY kind`)
+      .all().map(({ kind, count }) => [kind, count]));
+  }
+
   hasAllHistory(owner, kind, entries) {
     if (!entries.length) return true;
     const select = this.db.prepare('SELECT 1 FROM trade_history WHERE owner = ? AND kind = ? AND id = ?');
     return entries.every(([id]) => select.get(owner, kind, id));
   }
 
+  saveCursor(key, value, expires) {
+    this.transaction(() => {
+      this.db.prepare("DELETE FROM state WHERE expires <= ? AND (key GLOB 'private:scan-cursor:*' OR key GLOB 'private:event-cursor:*')")
+        .run(Date.now());
+      this.set(key, value, expires);
+    });
+  }
+
+  observeOrderCompetition(owner, observation, epoch) {
+    const key = `private:competition:${owner}:${observation.order_id}`;
+    const saved = this.get(key);
+    const unchanged = (previous) => previous?.competitive === observation.competitive
+      && previous.competitor_price_isk === observation.competitor_price_isk;
+    if (unchanged(saved) || saved?.checked_at >= observation.checked_at) return saved;
+    return this.transaction(() => {
+      if ((this.get('auth:epoch') ?? 0) !== epoch) return null;
+      const current = this.get(key);
+      if (unchanged(current) || current?.checked_at >= observation.checked_at) return current;
+      const state = { ...observation, since_at: current?.competitive === observation.competitive
+        ? current.since_at ?? current.checked_at : observation.checked_at };
+      this.set(key, state, Date.now() + 120 * time.day);
+      if (current && current.competitive !== observation.competitive) this.retain(owner, 'competition', [[
+        `${observation.order_id}:${observation.checked_at}:${observation.competitive}`, observation,
+      ]]);
+      if (current?.competitor_price_isk != null && observation.competitor_price_isk != null
+          && current.competitor_price_isk !== observation.competitor_price_isk) {
+        this.retain(owner, 'quote_observation', [[`${observation.order_id}:${observation.checked_at}`, {
+          ...observation, previous_competitor_price_isk: current.competitor_price_isk,
+        }]]);
+      }
+      return state;
+    });
+  }
+
+  observeInventory(owner, groups, checkedAt, epoch, ownership) {
+    if (!checkedAt) return;
+    const key = `private:inventory-observation:${owner}:${ownership}`;
+    if (this.get(key)?.checked_at >= checkedAt) return;
+    this.transaction(() => {
+      if ((this.get('auth:epoch') ?? 0) !== epoch) return;
+      const prior = this.get(key);
+      if (prior?.checked_at >= checkedAt) return;
+      const hash = ({ type_id, location_id, ownership }) => `${type_id}:${location_id}:${ownership}`;
+      if (prior) {
+        const amounts = new Map(prior.groups.map((group) => [hash(group), group.quantity]));
+        this.retain(owner, 'inventory_observation', groups.map((group) => [hash(group), group])
+          .filter(([id, group]) => group.quantity > (amounts.get(id) ?? 0))
+          .map(([id, group]) => [`${checkedAt}:${id}`, { ...group, quantity: group.quantity - (amounts.get(id) ?? 0), checked_at: checkedAt }]));
+      }
+      this.set(key, { checked_at: checkedAt, groups }, Date.now() + 120 * time.day);
+    });
+  }
+
   clearCharacter() {
     this.transaction(() => {
       this.set('auth:epoch', (this.get('auth:epoch') || 0) + 1);
       this.remove('character');
+      this.db.exec(`DELETE FROM state WHERE key GLOB 'private:scan-cursor:*' OR key GLOB 'private:event-cursor:*'
+        OR key GLOB 'private:competition:*' OR key GLOB 'private:inventory-observation:*' OR key GLOB 'private:order-observations:*'`);
       this.db.exec("DELETE FROM state WHERE key GLOB 'auth:*:*'; DELETE FROM trade_history;");
       this.db.prepare("DELETE FROM state WHERE key GLOB 'private:*' AND expires <= ?").run(Date.now());
       // Drop private data while keeping CCP's expiry if the same character logs back in.

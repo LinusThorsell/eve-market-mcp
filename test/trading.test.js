@@ -127,6 +127,7 @@ test('spreads order fees over partial fills and keeps unfilled cancellation cost
   assert.equal(result.sales[1].allocated_sale_fees_isk, 30);
   assert.equal(result.sales[1].allocated_relisting_fees_isk, 30);
   assert.equal(result.fees.identified_relisting_fees_isk, 80);
+  assert.equal(result.order_relisting_paid.get('50'), 80);
   assert.equal(result.fees.unrecovered_terminal_order_fees_isk, 100);
   assert.equal(result.products[0].net_realized_profit_isk, null);
 });
