@@ -91,10 +91,15 @@ async function composite(withBrief = false) {
   const portfolio = new Portfolio(wallet, market, character, universe);
   if (withBrief) {
     const { TradingWorkflow } = await load('trading-workflow');
+    const opportunities = active.slice(0, 4).map(({ type_id }) => ({ type_id, name: String(type_id), suggested_quantity: 5,
+      maximum_total_committed_isk: 2200, net_profit_isk: 100, warnings: [], scenarios: { pessimistic: { net_profit_isk: 30 } } }));
     const scanner = { market, scan: () => wait({ status: 'complete', market_freshness: freshness,
-      items: active.slice(0, 4).map(({ type_id }) => ({ type_id, name: String(type_id), suggested_quantity: 5, maximum_total_committed_isk: 2200,
-        net_profit_isk: 100, warnings: [], scenarios: { pessimistic: { net_profit_isk: 30 } } })) }) };
+      items: opportunities }) };
     const workflow = new TradingWorkflow(portfolio, scanner, wallet, character);
+    workflow.allocate = () => wait({ status: 'validated', market_freshness: freshness, total_committed_isk: 8800, discovery_only: [], watchlist: [],
+      validations: [], selected: opportunities.map(({ type_id, name }) => ({ type_id, name, quantity: 5, total_committed_isk: 2200,
+        scenario_prices_and_profit: { pessimistic: { net_profit_isk: 30 }, base: { net_profit_isk: 100 }, optimistic: { net_profit_isk: 200 } },
+        validation: { validation_status: 'freshly_validated', freshness }, warnings: [] })) });
     const started = performance.now();
     const brief = await workflow.brief();
     if (brief.warnings.length) throw new Error(JSON.stringify(brief.warnings));
@@ -116,7 +121,11 @@ async function composite(withBrief = false) {
       if (result.positions?.length !== undefined && result.positions.length !== 12) throw new Error('Positions did not finish.');
       samples.push(performance.now() - started);
     }
-    results[name] = { calls: samples.length, p95_ms: p95(samples) };
+    const full = await variants[name]();
+    const detail = await load('detail');
+    const compactKey = { review_orders: 'reviews', trading_positions: 'positions', trading_performance: 'performance' }[name];
+    results[name] = { calls: samples.length, p95_ms: p95(samples), standard_bytes: Buffer.byteLength(JSON.stringify(full)),
+      summary_bytes: Buffer.byteLength(JSON.stringify(detail.compact(compactKey, full, 'summary'))) };
   }
   return results;
 }

@@ -269,7 +269,7 @@ export function reconcile(transactions, journal, since, personalRecords, options
       const acquisition = (fees.commission + fees.tax) / quantity;
       pool.lots.push({ quantity, gross: price, fees: acquisition, relist: fees.relist / quantity,
         cost: price + acquisition + fees.relist / quantity, date: trade.date, transaction_id: String(trade.transaction_id),
-        wallet, fees_complete: fees.commissionObserved, confidence: fees.inferred ? 'inferred' : 'exact' });
+        wallet, location_id: trade.location_id, fees_complete: fees.commissionObserved, confidence: fees.inferred ? 'inferred' : 'exact' });
       continue;
     }
     const used = takeLots(pool.lots, quantity, pool.head);

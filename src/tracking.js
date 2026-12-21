@@ -54,6 +54,7 @@ export class TradeTracking {
                 regions.get(order.region_id).add(order.type_id);
               }
               for (const [region, types] of regions) {
+                this.store.prioritizeMarketHistory(region, [...types], 3);
                 this.market.intelligence.start(region, [...types].map((type_id) => ({ type_id })), this.market.bulkCached(region)?.snapshot_id ?? null);
               }
             }

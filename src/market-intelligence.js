@@ -27,6 +27,12 @@ export function summarizeHistory(rows, days, end = windowEnd()) {
   const recentUnits = recent.filter(({ date }) => date >= recentStart).reduce((sum, row) => sum + row.volume, 0);
   const previous = trailing ? (volume - recentUnits) / (days - trailing) : null;
   const concentration = volume ? Math.max(...volumes) / volume : null;
+  const latest = recent[0];
+  const datePrices = new Map(recent.map(({ date, average }) => [date, average]));
+  const change = (daysBack) => {
+    const basis = latest && datePrices.get(day(Date.parse(latest.date) - daysBack * time.day));
+    return basis ? isk(100 * (latest.average / basis - 1)) : null;
+  };
   return { ...historyStats(recent, days),
     days_requested: days, days_with_activity: recent.length, median_daily_volume: quantile(
       volumes.concat(Array(Math.max(0, days - volumes.length)).fill(0)), .5),
@@ -35,6 +41,9 @@ export function summarizeHistory(rows, days, end = windowEnd()) {
     volume_weighted_price_isk: volume ? isk(recent.reduce((sum, row) => sum + row.average * row.volume, 0) / volume) : null,
     recent_volume_days: trailing, recent_average_daily_volume: trailing ? recentUnits / trailing : null,
     earlier_average_daily_volume: previous, recent_volume_change_percent: previous ? 100 * (recentUnits / trailing / previous - 1) : null,
+    recent_to_baseline_volume_ratio: previous ? recentUnits / trailing / previous : null,
+    latest_reported_day: latest?.date ?? null,
+    daily_price_change_1d_percent: change(1), daily_price_change_3d_percent: change(3), daily_price_change_7d_percent: change(7),
     largest_day_volume_share: concentration,
     anomalous_volume_days: recent.filter((row) => recent.length >= 4
       && (row.volume / volume >= .35 || row.volume >= 4 * medianReported))
@@ -55,18 +64,18 @@ export class MarketIntelligence {
     const expires = Date.parse(history.freshness?.expires_at);
     if (!Number.isFinite(expires)) return;
     const previous = this.store.marketHistoryEntry(region, type);
-    if (previous?.status === 'available' && previous.expires >= expires) return;
+    if (previous?.metrics_version === 2 && previous.expires >= expires) return;
     const daily = history.daily.map(({ date, average, volume }) => ({ date, average, volume }));
     this.store.saveMarketHistory(region, type, {
       type_id: type, status: daily.some(({ average, volume }) => average > 0 && volume > 0) ? 'available' : 'empty',
       expires, daily, freshness: history.freshness,
-      metrics_as_of: day(windowEnd()), metrics: summarizeHistory(daily, 14),
+      metrics_version: 2, metrics_as_of: day(windowEnd()), metrics: summarizeHistory(daily, 14),
     });
   }
 
   history(entry, days) {
     if (!entry || entry.status !== 'available') return null;
-    const metrics = days === 14 && entry.metrics_as_of === day(windowEnd()) ? entry.metrics : summarizeHistory(entry.daily, days);
+    const metrics = days === 14 && entry.metrics_version === 2 && entry.metrics_as_of === day(windowEnd()) ? entry.metrics : summarizeHistory(entry.daily, days);
     return { ...metrics, freshness: { ...entry.freshness, stale: Date.parse(entry.freshness?.expires_at) <= Date.now() } };
   }
 
@@ -89,13 +98,61 @@ export class MarketIntelligence {
     const job = this.store.get(`market-index:job:${region}`);
     const newest = Math.max(0, ...coverage.map(({ fresh_until }) => fresh_until));
     const retry = job?.retry_until > now ? job.retry_until : job?.lease_until > now ? now + 5 * time.second : null;
+    const universe = this.store.marketUniverseCoverage(region, now);
+    const examined = universe.examined;
+    const rate = job?.products_per_second ?? null;
     return { region_id: region, enriched_products: coverage.filter(({ status }) => status === 'available').length,
       fresh_products: coverage.filter(({ status, fresh_until }) => status === 'available' && fresh_until > now).length,
       stale_products: coverage.filter(({ status, fresh_until }) => status === 'available' && fresh_until <= now).length,
       known_missing_products: coverage.filter(({ status, expires }) => status !== 'available' && expires > now).length,
       latest_history_expiry: newest ? iso(newest) : null, next_poll_at: retry ? iso(retry) : null,
+      universe: { ...universe, unexamined: universe.eligible - examined,
+        examined_fraction: universe.eligible ? examined / universe.eligible : null,
+        enriched_fraction: universe.eligible ? (universe.fresh + universe.stale) / universe.eligible : null,
+        initial_coverage_active_seconds: rate > 0 ? Math.ceil((universe.eligible - examined) / rate) : null,
+        snapshot_id: this.store.get(`market-index:universe:${region}`)?.generation ?? null },
+      enrichment_products_per_active_second: rate,
+      paused_for_regional_collection: this.store.regionalActive(now),
       generation: job?.id ?? null, update: job ? { ...job, running: job.lease_until > now } : null,
     };
+  }
+
+  updateUniverse(region, snapshot) {
+    if (!snapshot?.snapshot_id || this.store.get(`market-index:universe:${region}`)?.generation === snapshot.snapshot_id) return;
+    const counts = new Map();
+    for (const order of snapshot.data) {
+      if (!Number.isSafeInteger(order.type_id) || order.volume_remain <= 0) continue;
+      const count = counts.get(order.type_id) ?? { buy: 0, sell: 0, orders: 0 };
+      count[order.is_buy_order ? 'buy' : 'sell'] += order.volume_remain;
+      count.orders++;
+      counts.set(order.type_id, count);
+    }
+    this.store.saveMarketUniverse(region, snapshot.snapshot_id, new Map([...counts].map(([type, count]) => [
+      type, Math.log1p(Math.min(100_000, count.buy, count.sell)) + Math.log1p(Math.min(100, count.orders)),
+    ])));
+  }
+
+  async maintain(regions) {
+    if (this.store.regionalActive()) return;
+    for (let i = 0; i < regions.length; i++) {
+      const position = ((this.nextRegion ?? 0) + i) % regions.length;
+      const region = regions[position];
+      if (this.store.regionalActive()) return;
+      if (this.jobs.has(region)) continue;
+      const previous = this.store.get(`market-index:job:${region}`);
+      if (previous?.retry_until > Date.now()) continue;
+      this.importHistory(region);
+      const complete = this.store.get(`market-scan:snapshot:${region}`);
+      if (complete?.id && complete.id !== this.store.get(`market-index:universe:${region}`)?.generation) {
+        this.updateUniverse(region, await this.market.regional.load(region));
+      }
+      const targets = this.store.marketHistoryWork(region, Date.now());
+      if (targets.length && !this.store.regionalActive()) {
+        this.nextRegion = (position + 1) % regions.length;
+        this.start(region, targets, complete?.id ?? null);
+        return this.jobs.get(region)?.done;
+      }
+    }
   }
 
   importHistory(region) {
@@ -118,7 +175,7 @@ export class MarketIntelligence {
   async work(region, priorities, snapshotId, categoryFilters) {
     const now = Date.now();
     const guard = this.store.get('guard:esi');
-    if (guard?.until === null || guard?.until > now) return;
+    if (guard?.until === null || guard?.until > now || this.store.regionalActive(now)) return;
     const indexed = new Map(this.store.marketHistoryCoverage(region).map((entry) => [entry.type_id, entry]));
     const targets = [];
     for (const item of priorities) {
@@ -131,7 +188,7 @@ export class MarketIntelligence {
     }
     if (!targets.length) return;
     const job = { id: randomUUID(), snapshot_id: snapshotId, started_at: iso(now), lease_until: now + 90 * time.second,
-      completed: 0, target: targets.length, last_error: null };
+      completed: 0, target: targets.length, requests_completed: 0, last_error: null };
     if (!this.store.marketIndexLease(region, job, now)) return;
     const key = `market-index:job:${region}`;
     const save = () => {
@@ -139,6 +196,7 @@ export class MarketIntelligence {
     };
     for (const { type_id } of targets) {
       if (this.store.get(key)?.id !== job.id) return;
+      if (this.store.regionalActive()) { job.pause_reason = 'regional_collection'; break; }
       try {
         if (categoryFilters) {
           let details = this.details(region, type_id);
@@ -155,6 +213,7 @@ export class MarketIntelligence {
         if (!current || current.expires <= Date.now()) {
           const history = await this.market.history({ region_id: region, type_id, days: 90 });
           this.record(region, type_id, history);
+          job.requests_completed++;
         }
       } catch (error) {
         if (error instanceof UserError && error.code === 'ESI_NOT_FOUND') {
@@ -162,6 +221,10 @@ export class MarketIntelligence {
           this.store.saveMarketHistory(region, type_id, {
             ...old, type_id, status: old?.status ?? 'missing', expires: Math.max(Date.now() + time.hour, error.retryAt ?? 0),
           });
+          job.requests_completed++;
+        } else if (error instanceof UserError && error.code === 'ESI_BACKGROUND_DEFERRED') {
+          job.pause_reason = 'regional_collection';
+          break;
         } else if (error instanceof UserError && error.code === 'STATIC_NOT_FOUND') {
           this.store.set(`market-index:details:${region}:${type_id}`,
             { category_id: null, market_group_id: null, expires: error.retryAt ?? Date.now() + time.hour });
@@ -173,6 +236,8 @@ export class MarketIntelligence {
       } finally {
         job.completed++;
         job.last_progress_at = iso(Date.now());
+        job.products_per_second = job.requests_completed > 1
+          ? Number((job.requests_completed * time.second / Math.max(time.second, Date.now() - now)).toFixed(2)) : null;
         job.lease_until = Date.now() + 90 * time.second;
         save();
         if (this.store.marketHistoryEntry(region, type_id)?.status === 'available') this.waiters.get(region)?.();

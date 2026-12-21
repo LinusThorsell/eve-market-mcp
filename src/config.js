@@ -4,7 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const name = 'eve-market-mcp';
-export const version = '0.6.0';
+export const version = '0.7.0';
 export const scope = 'esi-markets.read_character_orders.v1';
 export const skillsScope = 'esi-skills.read_skills.v1';
 export const assetsScope = 'esi-assets.read_assets.v1';
@@ -48,12 +48,21 @@ export function config() {
   if (division && !/^[1-7]$/.test(division)) throw new UserError('EVE_CORPORATION_WALLET_DIVISION must be a wallet division from 1 to 7.');
   const directory = process.env.EVE_STATE_DIR || join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), name);
   if (!isAbsolute(directory)) throw new UserError('EVE_STATE_DIR must be an absolute path.');
+  const regionSetting = process.env.EVE_MARKET_REGIONS?.trim() || '10000002';
+  const marketRegions = regionSetting === 'off' ? [] : [...new Set(regionSetting.split(',').map((value) => Number(value.trim())))];
+  if (marketRegions.some((id) => !Number.isInteger(id) || id < 10_000_000 || id > 19_999_999)) {
+    throw new UserError('EVE_MARKET_REGIONS must contain comma-separated region IDs or off.');
+  }
+  const margin = Number(process.env.EVE_SNAPSHOT_MARGIN_SECONDS ?? 20);
+  if (!Number.isFinite(margin) || margin < 0 || margin > 120) throw new UserError('EVE_SNAPSHOT_MARGIN_SECONDS must be between 0 and 120.');
 
   return {
     clientId,
     port,
     directory,
     trackTrades: process.env.EVE_TRADE_TRACKING !== 'false',
+    marketRegions,
+    snapshotMargin: margin * time.second,
     corporationDivision: division ? Number(division) : undefined,
     userAgent: `${name}/${version} (${contact})`,
   };

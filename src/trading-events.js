@@ -13,6 +13,12 @@ export class TradingEvents {
     const wallet = walletLabel(account);
     const owner = orderHistoryOwner(account);
     const store = this.wallet.store;
+    const epoch = store.get('auth:epoch') ?? 0;
+    const token = cursor ? store.getFresh(`private:event-cursor:${cursor}`, Date.now()) : null;
+    if (cursor && (!token || token.owner !== owner || token.epoch !== epoch)) {
+      throw new UserError('This event cursor is no longer available for the selected wallet.', { code: 'EVENT_CURSOR_INVALID',
+        context: { reason: token ? 'wallet_or_authorization_changed' : 'expired_or_unknown_cursor' } });
+    }
     const sync = await Promise.allSettled([
       this.wallet.syncTransactions(account, undefined, 1), this.market.characterOrders(account, false),
       this.market.characterOrders(account, true),
@@ -24,7 +30,9 @@ export class TradingEvents {
       result.push({ event_id: `${kind}:${id}`, kind, type_id: row.type_id, quantity: row.quantity ?? null,
         order_id: row.order_id ?? null, transaction_id: row.transaction_id ?? null,
         event_at: row.event_at ?? null, observed_at: observed, first_observed_at: row.first_observed_at ?? null,
-        confidence: row.confidence ?? 'observed', evidence: notes, ...(detail === 'full' && { source_record: row }) });
+        latest_observed_at: row.latest_observed_at ?? row.first_observed_at ?? null,
+        classification: notes.classification ?? kind,
+        confidence: row.confidence ?? 'observed', evidence: notes, source_record: row });
     };
     for (const trade of this.wallet.records(account).transactions) {
       if (trade.is_personal === false) continue;
@@ -46,13 +54,18 @@ export class TradingEvents {
           add('order_partially_filled', identity,
             { ...order, quantity: previous.volume_remain - order.volume_remain, first_observed_at: at, confidence: 'inferred' },
             { previous_remaining: previous.volume_remain, remaining: order.volume_remain,
+              classification: 'observed_quantity_reduction_possible_partial_fill',
+              confirmed_executed_quantity: null,
               source: 'Quantity reduction while still active. Individual executions are unassigned.' });
         }
       }
     }
     for (const row of store.history(owner, 'terminal_orders')) {
       add(row.state === 'cancelled' ? 'order_cancelled' : 'order_closed', row.order_id, row,
-        { terminal_state: row.state, remaining_quantity: row.volume_remain, source: 'ESI historical order' });
+        { terminal_state: row.state, remaining_quantity: row.volume_remain,
+          classification: row.state === 'expired' ? 'order_expired' : row.state === 'cancelled' ? 'explicit_cancellation'
+            : row.state === 'fulfilled' ? 'terminal_fulfilled_state' : 'terminal_state_unknown_execution',
+          confirmed_executed_quantity: null, source: 'ESI historical order' });
     }
     for (const row of store.history(owner, 'competition')) {
       add(row.competitive ? 'order_became_competitive' : 'order_became_noncompetitive',
@@ -70,32 +83,23 @@ export class TradingEvents {
         { location_id: row.location_id, ownership: row.ownership,
           source: 'Packaged stock increased between inventory reads. Acquisition source is unknown.' });
     }
-    let from = since ? sinceDate(since) : new Date(Date.now() - time.day).toISOString();
-    let afterId = '';
-    if (cursor) {
-      const key = `private:event-cursor:${cursor}`;
-      const saved = store.getFresh(key, Date.now());
-      if (!saved || saved.owner !== owner || saved.epoch !== (store.get('auth:epoch') ?? 0)) {
-        throw new UserError('This event cursor is no longer available for the selected wallet.', { code: 'EVENT_CURSOR_INVALID' });
-      }
-      ({ at: from, event_id: afterId } = saved);
-    }
-    const events = result.filter((row) => row.observed_at >= from && (!afterId || byObservation(row, { observed_at: from, event_id: afterId }) > 0))
-      .sort(byObservation).slice(0, limit);
-    const last = events.at(-1);
+    const from = token?.since ?? token?.at ?? (since ? sinceDate(since) : new Date(Date.now() - time.day).toISOString());
+    const page = store.eventPage(owner, result.sort(byObservation), token, from, limit, epoch);
+    const events = page.rows.map(({ source_record, ...row }) => detail === 'full' ? { ...row, source_record } : row);
     let next = cursor ?? null;
-    if (last) {
+    if (!token || token.sequence !== page.sequence) {
       next = globalThis.crypto.randomUUID();
-      store.saveCursor(`private:event-cursor:${next}`, { owner, epoch: store.get('auth:epoch') ?? 0,
-        at: last.observed_at, event_id: last.event_id }, Date.now() + time.day);
+      store.saveCursor(`private:event-cursor:${next}`, { owner, epoch, since: from,
+        sequence: page.sequence, baseline: page.baseline, ...(token?.at && { at: token.at, event_id: token.event_id }) }, Date.now() + time.day);
     }
     const { names, error } = await this.universe.itemNames(events.map(({ type_id }) => type_id).filter(Number.isSafeInteger));
     return { character: { id: account.id, name: account.name }, wallet, since: from, next_cursor: next, name_lookup_error: error,
+      has_more: page.has_more,
       events: events.map((row) => ({ ...row, item_name: names.get(row.type_id) ?? null })),
       partial: sync.some((row) => row.status === 'rejected'),
       sync: sync.map((row, i) => ({ source: ['wallet_transactions', 'active_orders', 'historical_orders'][i],
         status: row.status === 'fulfilled' ? 'available' : 'unavailable',
         ...(row.status === 'rejected' && { error_code: row.reason?.code ?? 'DEPENDENCY_FAILED' }) })),
-      coverage: 'Ascending by first observation, or by execution date for older transactions without a retained observation time. Terminal states do not establish fills.' };
+      coverage: 'Ordered by persistent ingestion sequence. Late-arriving executions retain their original event time. Terminal states and quantity reductions use separate evidence from confirmed executions.' };
   }
 }

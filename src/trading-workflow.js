@@ -3,6 +3,7 @@ import { time } from './config.js';
 import { compact, compactReview } from './detail.js';
 import { opportunityScenarios, quantityWithin } from './scanner.js';
 import { isk } from './trade-math.js';
+import { marketSlots } from './character.js';
 
 function briefAttention(row) {
   const { order, review } = compactReview(row);
@@ -16,9 +17,9 @@ function briefAttention(row) {
     crosses_opposing_book: row.next_tick_crosses_visible_order ?? null, market_freshness: row.market_freshness ?? null };
 }
 
-export function allocateCandidates(candidates, { available, budget, reserve, share, slots, minimum, profile, rates }) {
+export function allocateCandidates(candidates, { available, budget, reserve, share, slots, minimum, minProfit = 0, profile, rates }) {
   const cashCap = Math.max(0, Math.min(available, budget ?? Infinity));
-  const deployable = Math.max(0, isk(cashCap - reserve));
+  const deployable = Math.max(0, Math.floor((cashCap - reserve) * 100 + 1e-8) / 100);
   const positionCap = Math.floor(deployable * share * 100) / 100;
   const selected = [];
   const rejected = [];
@@ -28,11 +29,14 @@ export function allocateCandidates(candidates, { available, budget, reserve, sha
   for (const candidate of [...candidates].sort((a, b) => score(b) - score(a) || a.type_id - b.type_id)) {
     const { type_id, name, proposed_buy_isk: buy, proposed_sell_isk: sell, history, suggested_quantity: max } = candidate;
     const exposed = Object.values(candidate.existing_exposure ?? {}).some((quantity) => quantity > 0);
+    const bindingCapital = remaining < positionCap ? 'shared_cash_with_fees' : 'position_cap_with_fees';
     const quantity = quantityWithin(buy, sell, max, Math.min(remaining, positionCap), rates);
     let reason = exposed ? 'existing_exposure' : selected.length * 2 + 2 > slots ? 'insufficient_order_slots'
       : !quantity ? 'cash_or_position_cap' : null;
-    const scenarios = reason ? null : opportunityScenarios(buy, sell, quantity, history, rates);
-    if (!reason && (scenarios.base.net_roi < minimum || scenarios.base.net_profit_isk <= 0)) reason = 'base_return_after_resizing';
+    const scenarios = reason ? null : opportunityScenarios(buy, sell, quantity, history, rates, candidate.executable_bids);
+    if (!reason && (scenarios.base.net_roi < minimum || scenarios.base.net_profit_isk < minProfit || scenarios.base.net_profit_isk <= 0)) {
+      reason = 'base_return_after_resizing';
+    }
     if (!reason && profile === 'conservative' && (scenarios.pessimistic.net_profit_isk <= 0 || history.freshness?.stale)) {
       reason = 'pessimistic_profit_or_history_freshness';
     }
@@ -48,6 +52,11 @@ export function allocateCandidates(candidates, { available, budget, reserve, sha
     selected.push({ type_id, name, quantity, proposed_buy_isk: buy, total_committed_isk: committed,
       initial_cash_isk: upfront, future_listing_fee_reserve_isk: future, order_slots_reserved: 2,
       scenario_prices_and_profit: values, warnings: candidate.warnings, ranking_score: candidate.ranking_score,
+      validation: candidate.validation ?? null, immediate_liquidation: scenarios.immediate_liquidation ?? null,
+      ...(candidate.sizing && { sizing: { ...candidate.sizing, final_quantity: quantity,
+        binding_constraint: quantity < max ? bindingCapital : candidate.sizing.binding_constraint,
+        estimated_regional_participation: quantity / (history.average_daily_regional_volume * candidate.sizing.holding_period_days),
+      } }),
       rationale: 'Ranked on supported scenarios and resized to fit shared cash and the per-item cap.' });
   }
   const total = (key) => isk(selected.reduce((sum, row) => sum + row[key], 0));
@@ -70,33 +79,79 @@ export class TradingWorkflow {
   async slots(account) {
     const skills = await this.character.skills({ character_id: account.id, trade_only: true, limit: 1 });
     if (!account.corporation_id) return skills.market_order_slots;
-    const own = await this.scanner.market.characterOrders(account, false);
+    const own = await this.scanner.market.characterOrders(account, false, { includeAllDivisions: true });
     const personal = await this.scanner.market.characterOrders({ id: account.id }, false);
-    const used = new Set([...own.data, ...personal.data].map(({ order_id }) => order_id)).size;
+    const used = new Set([...(own.issued_in_corporation ?? own.data), ...personal.data].map(({ order_id }) => String(order_id))).size;
     return { ...skills.market_order_slots, used, available: Math.max(0, skills.market_order_slots.maximum - used),
-      coverage: 'Visible character orders and orders issued in the selected corporation division.' };
+      coverage: 'Visible character orders and character-issued orders in the current corporation.' };
   }
 
   async allocate({ budget, reserve_isk = 0, max_position_share = .25, max_new_orders = 6, min_net_roi = .15,
-    risk_profile = 'balanced', ...input }) {
+    risk_profile = 'balanced', min_unit_price = 0, max_unit_price = 5_000_000, min_net_profit_isk = 0,
+    max_volume_participation = .05, holding_period_days = 1, station = 'Jita', validation_limit = 10, ...input }) {
     const account = await this.wallet.account(input);
-    const [balance, slots] = await Promise.all([this.wallet.accountBalance(account), this.slots(account)]);
+    const balance = await this.wallet.accountBalance(account);
     const cash = Math.max(0, Math.min(balance.available_isk, budget ?? Infinity) - reserve_isk);
-    const positionCap = cash * max_position_share;
-    const scan = positionCap > 0 && Math.min(slots.available, max_new_orders) >= 2
-      ? await this.scanner.scan({ ...input, budget: cash, max_item_capital_isk: positionCap, min_net_roi, limit: 25 }) : null;
-    const rates = scan?.fees && { buy_mode: 'listing', sell_mode: 'listing', sales_tax_percent: scan.fees.sales_tax_percent,
-      buy_broker_percent: scan.fees.broker_percent, sell_broker_percent: scan.fees.broker_percent };
-    return { wallet: balance.wallet, venue: scan?.venue ?? null, risk_profile,
-      status: scan?.status ?? 'insufficient_cash_or_slots', snapshot_id: scan?.snapshot_id ?? null,
+    const options = { available: balance.available_isk, budget, reserve: reserve_isk, share: max_position_share,
+      minimum: min_net_roi, minProfit: min_net_profit_isk, profile: risk_profile, slots: 0 };
+    if (cash <= 0 || max_new_orders < 2) return { wallet: balance.wallet, status: cash <= 0 ? 'insufficient_cash' : 'insufficient_order_slots',
+      order_slots: null, validations: [], ...allocateCandidates([], options) };
+    const venue = await this.scanner.universe.station(station);
+    const [context, { data: skills, freshness: skillsFreshness }] = await Promise.all([
+      this.scanner.tradingContext(account, venue, balance), this.character.fetchSkills(account.id),
+    ]);
+    const maximum = marketSlots(skills.skills);
+    const slots = { used: context.own.size, maximum, available: Math.max(0, maximum - context.own.size),
+      freshness: context.reconciliation.freshness, personal_orders_freshness: context.personal?.freshness ?? null, skills_freshness: skillsFreshness,
+      coverage: 'Visible character orders and character-issued orders in the current corporation.' };
+    options.slots = Math.min(slots.available, max_new_orders);
+    const positionCap = Math.floor(cash * max_position_share * 100) / 100;
+    const scan = positionCap > 0 && options.slots >= 2
+      ? await this.scanner.scan({ ...input, budget: cash, max_item_capital_isk: positionCap, min_net_roi, min_unit_price, max_unit_price,
+        min_net_profit_isk, max_volume_participation, holding_period_days, limit: 25 }, context) : null;
+    const rates = { buy_mode: 'listing', sell_mode: 'listing', sales_tax_percent: context.fees.sales_tax_percent,
+      buy_broker_percent: context.fees.broker_percent, sell_broker_percent: context.fees.broker_percent };
+    options.rates = rates;
+    const routes = new Map();
+    const constraints = { cap: positionCap, minPrice: min_unit_price, maxPrice: max_unit_price, minProfit: min_net_profit_isk, minRoi: min_net_roi,
+      participation: max_volume_participation, holdingDays: holding_period_days };
+    const shortlist = (scan?.items ?? []).slice(0, Math.min(validation_limit, Math.floor(options.slots / 2) * 2 + 2));
+    const validations = [];
+    const started = performance.now();
+    for (let i = 0; i < shortlist.length && (i === 0 || performance.now() - started < 5_000); i += 3) {
+      const batch = shortlist.slice(i, i + 3);
+      validations.push(...await Promise.all(batch.map((candidate) =>
+        this.scanner.validate(candidate, context, rates, constraints, routes))));
+    }
+    const sources = [balance.freshness, slots.freshness, slots.personal_orders_freshness, skillsFreshness,
+      context.assets.freshness, context.assets.corporation_deliveries?.freshness, context.fees.freshness].filter(Boolean);
+    const inputsExpired = sources.some((source) => source.stale || Date.parse(source.expires_at) <= Date.now());
+    const ready = validations.filter((row) => row.candidate && !inputsExpired && Date.parse(row.freshness.expires_at) > Date.now());
+    const stillValid = new Set(ready);
+    const plan = allocateCandidates(ready.map((row) => row.candidate), options);
+    const status = options.slots < 2 ? 'insufficient_order_slots' : plan.selected.length ? 'validated'
+      : shortlist.length ? 'no_validated_allocation' : scan?.status ?? 'no_candidates';
+    return { wallet: balance.wallet, venue, risk_profile, status,
+      discovery_status: scan?.status ?? null, snapshot_id: scan?.snapshot_id ?? null,
       market_freshness: scan?.market_freshness ?? null, intelligence: scan?.intelligence ?? null, order_slots: slots,
-      ...allocateCandidates(scan?.items ?? [], { available: balance.available_isk, budget, reserve: reserve_isk,
-        share: max_position_share, slots: Math.min(slots.available, max_new_orders), minimum: min_net_roi, profile: risk_profile, rates }),
-      note: 'Reserve is subtracted from the lesser of the budget and wallet balance. Two slots per item cover separate buy and sell listings. Candidates come from the current ranked page. Scenario totals assume full fills.' };
+      ranking_coverage: scan?.ranking_coverage ?? null, watchlist: scan?.watchlist ?? [],
+      validation_latency_ms: Math.round(performance.now() - started), discovery_candidates: scan?.items.length ?? 0,
+      validation_candidate_cap: shortlist.length,
+      validations: validations.map((row) => {
+        const { candidate, ...result } = row;
+        if (candidate && !stillValid.has(row)) return { ...result, validation_status: 'stale',
+          reason: inputsExpired ? 'wallet_order_asset_or_fee_data_expired' : 'item_book_expired_during_validation' };
+        return result;
+      }),
+      component_freshness: { wallet: balance.freshness ?? null, assets: context.assets.freshness ?? null,
+        deliveries: context.assets.corporation_deliveries?.freshness ?? null, fees: context.fees.freshness ?? null },
+      discovery_only: (scan?.items ?? []).slice(validations.length).map(({ type_id, name }) => ({ type_id, name, validation_status: 'discovery_only' })),
+      ...plan,
+      note: 'Reserve is subtracted from the lesser of budget and wallet balance. The plan reserves two slots per item and future listing fees. Validated prices use eligible item-specific ESI books within their cache lifetimes. Scenario totals assume full fills.' };
   }
 
   async brief({ period = '24h', station, include_personal = true, include_order_review = true, include_opportunities = true,
-    detail = 'summary', trading_account, ...input } = {}) {
+    detail = 'summary', trading_account, include_personal_cost_basis = false, ...input } = {}) {
     const since = new Date(Date.now() - Number(period.slice(0, -1)) * (period.endsWith('h') ? time.hour : time.day)).toISOString();
     if (trading_account) {
       const profile = this.scope.profile(trading_account);
@@ -105,7 +160,8 @@ export class TradingWorkflow {
       const selections = this.scope.selectable(profile);
       const anchor = selections.find((selection) => selection.wallet === 'corporation') ?? selections[0];
       const [combined, individual] = await Promise.allSettled([ledger, this.brief({ ...anchor, period, station: reference,
-        detail, include_personal, include_order_review, include_opportunities })]);
+        detail, include_personal, include_personal_cost_basis: profile.shared_fifo && profile.include_personal_wallet,
+        include_order_review, include_opportunities })]);
       return { trading_account, since, unified_ledger: combined.value ?? null, reference_wallet_brief: individual.value ?? null,
         partial: [combined, individual].some((row) => row.status === 'rejected' || row.value?.partial),
         status_by_section: { unified_ledger: combined.status, reference_wallet_brief: individual.status },
@@ -115,7 +171,7 @@ export class TradingWorkflow {
     const extended = detail === 'full';
     const tasks = {
       balance: this.wallet.accountBalance(account),
-      portfolio: this.portfolio.summarize({ ...input, since, limit: extended ? 20 : 6, include_personal_cost_basis: include_personal }),
+      portfolio: this.portfolio.summarize({ ...input, since, limit: extended ? 20 : 6, include_personal_cost_basis }),
       slots: this.slots(account),
       recent_executions: this.wallet.list('transaction', { ...input, since, limit: extended ? 25 : 8, backfill_pages: 1 }),
     };
@@ -123,10 +179,11 @@ export class TradingWorkflow {
       tasks.personal_executions = this.wallet.list('transaction', { character_id: account.id, wallet: 'personal', since,
         limit: extended ? 20 : 5, backfill_pages: 1 });
     }
-    if (include_order_review) tasks.order_review = this.portfolio.reviewOrders({ ...input, limit: extended ? 25 : 12, include_profitability: true });
+    if (include_order_review) tasks.order_review = this.portfolio.reviewOrders({ ...input, limit: extended ? 25 : 12,
+      include_profitability: true, include_personal_cost_basis });
     if (include_opportunities) tasks.opportunities = Promise.race([
-      this.scanner.scan({ ...input, station: station ?? 'Jita', limit: extended ? 10 : 4 }),
-      sleep(1_800, { status: 'pending', items: [] }, { ref: false }),
+      this.allocate({ ...input, station: station ?? 'Jita', max_new_orders: extended ? 8 : 4, validation_limit: extended ? 8 : 4 }),
+      sleep(2_800, { status: 'pending', selected: [] }, { ref: false }),
     ]);
     const entries = Object.entries(tasks);
     const settled = await Promise.allSettled(entries.map(([, task]) => task));
@@ -147,28 +204,46 @@ export class TradingWorkflow {
       .sort((a, b) => Math.abs(b.economic_review?.profit_change_isk ?? 0) - Math.abs(a.economic_review?.profit_change_isk ?? 0));
     const opportunities = data.opportunities;
     const portfolio = data.portfolio;
-    const report = portfolio ? compact('portfolio', portfolio, detail) : null;
-    if (report && detail === 'summary') {
-      delete report.active_orders;
-      report.valuation.listed_liquidation_by_location = report.valuation.listed_liquidation_by_location.map((row) => ({
-        type_id: row.type_id, item_name: row.item_name, location_id: row.location_id,
-        expected_after_tax_listing_proceeds_isk: row.expected_after_tax_listing_proceeds_isk,
-        liquidation: row.liquidation, unresolved_ranged_buy_orders: row.unresolved_ranged_buy_orders,
-      }));
-    }
+    const report = !portfolio ? null : detail === 'summary' ? {
+      inventory: { packaged_reference_value_isk: portfolio.inventory.packaged_stock_reference_value_isk,
+        deliveries_reference_value_isk: portfolio.inventory.packaged_deliveries_reference_value_isk,
+        unpriced_type_count: portfolio.inventory.unpriced_type_count, total_types: portfolio.inventory.total_positions,
+        deliveries_status: portfolio.inventory.corporation_deliveries?.status ?? null },
+      valuation: portfolio.valuation.totals,
+      known_exposure_including_buy_orders_isk: portfolio.valuation.known_exposure_isk,
+      listing_coverage: { quoted_orders: portfolio.valuation.quoted_listed_orders, total_orders: portfolio.valuation.total_listed_orders },
+      realized: { gross_profit_isk: portfolio.realized.gross_realized_profit_isk,
+        net_profit_isk: portfolio.realized.net_realized_profit_isk,
+        estimated_net_profit_isk: portfolio.realized.estimated_net_realized_profit_isk,
+        unknown_basis_units: portfolio.realized.unmatched_units, unallocated_fees_isk: portfolio.realized.unallocated_fees_isk,
+        cost_basis_confidence: portfolio.realized.cost_basis_confidence },
+      reconciliation: portfolio.wallet_reconciliation?.status ?? null, data_quality: portfolio.data_quality,
+    } : compact('portfolio', portfolio, detail);
+    const changes = portfolio?.order_changes;
+    const attentionPage = extended ? attention : attention.slice(0, 5).map(briefAttention);
     return { since, wallet: data.balance?.wallet ?? portfolio?.wallet ?? null,
       available_cash_isk: data.balance?.available_isk ?? portfolio?.available_isk ?? null,
       cash_before_new_reserves_isk: data.balance?.available_isk ?? portfolio?.available_isk ?? null,
       buy_escrow_isk: portfolio?.capital.esi_reported_buy_escrow_isk ?? null, order_slots: data.slots ?? null,
       portfolio: report,
+      changes: changes ? { cancelled_or_closed: changes.first_observed_terminal_orders.slice(0, 5),
+        terminal_state_counts: changes.terminal_state_counts, reprices: changes.observed_reprices.slice(0, 5),
+        newly_observed_listings: changes.newly_observed_listings.slice(0, 5),
+        quantity_reductions: changes.total_quantity_reductions, previous_cash_observation: portfolio.previous_cash_observation } : null,
       recent_executions: extended ? data.recent_executions ?? null : trades(data.recent_executions) ?? null,
       personal_executions: extended ? data.personal_executions ?? null : trades(data.personal_executions) ?? null,
-      orders_requiring_attention: extended ? attention : attention.slice(0, 5).map(briefAttention),
+      orders_requiring_attention: attentionPage, orders_attention_coverage: { shown: attentionPage.length, matched: attention.length,
+        active_orders_examined: data.order_review?.examined ?? null, total_active_orders: data.order_review?.total_active_orders ?? null },
       opportunities: opportunities ? extended ? opportunities : {
-        status: opportunities.status, snapshot_id: opportunities.snapshot_id, qualified_candidates: opportunities.qualified_candidates,
-        freshness: opportunities.market_freshness, items: opportunities.items?.map((row) => ({
-          type_id: row.type_id, name: row.name, quantity: row.suggested_quantity, maximum_total_committed_isk: row.maximum_total_committed_isk,
-          pessimistic_profit_isk: row.scenarios.pessimistic.net_profit_isk, base_profit_isk: row.net_profit_isk, warnings: row.warnings,
+        status: opportunities.status, snapshot_id: opportunities.snapshot_id, discovery_candidates: opportunities.discovery_candidates,
+        freshness: opportunities.market_freshness, ranking_coverage: opportunities.ranking_coverage,
+        total_suggested_commitment_isk: opportunities.total_committed_isk, items: opportunities.selected?.map((row) => ({
+          type_id: row.type_id, name: row.name, quantity: row.quantity, maximum_total_committed_isk: row.total_committed_isk,
+          pessimistic_profit_isk: row.scenario_prices_and_profit.pessimistic.net_profit_isk,
+          base_profit_isk: row.scenario_prices_and_profit.base.net_profit_isk,
+          optimistic_profit_isk: row.scenario_prices_and_profit.optimistic.net_profit_isk,
+          immediate_liquidation_profit_isk: row.immediate_liquidation?.net_profit_if_fully_liquidated_isk ?? null,
+          warnings: row.warnings, validation: row.validation,
         })) ?? [],
         watchlist: (opportunities.watchlist ?? []).slice(0, 2).map((row) => ({
           type_id: row.type_id, name: row.name, ask_deviation_percent: row.ask_deviation_percent, reason: row.reason,
@@ -179,8 +254,13 @@ export class TradingWorkflow {
       } : null,
       freshness: { wallet: data.balance?.freshness ?? null, recent_executions: data.recent_executions?.freshness ?? null,
         personal_executions: data.personal_executions?.freshness ?? null },
-      warnings, partial: warnings.length > 0 || Boolean(data.order_review?.partial)
-        || Boolean(opportunities && opportunities.status !== 'complete'),
+      warnings, partial_reasons: [
+        ...warnings.map(({ section, code, retry_at }) => ({ section, code, retry_at })),
+        ...(portfolio?.data_quality.unavailable_components ?? []).map((component) => ({ section: 'portfolio', code: 'SOURCE_UNAVAILABLE', component })),
+        ...(opportunities && ['pending', 'loading_regional_snapshot', 'regional_snapshot_failed', 'enriching_index', 'no_validated_allocation'].includes(opportunities.status)
+          ? [{ section: 'opportunities', code: opportunities.status.toUpperCase(), recovery: 'Check scanner coverage or retry allocation when the source is ready.' }] : []),
+      ], partial: warnings.length > 0 || Boolean(data.order_review?.partial) || Boolean(portfolio?.partial)
+        || Boolean(opportunities && ['pending', 'loading_regional_snapshot', 'regional_snapshot_failed', 'enriching_index'].includes(opportunities.status)),
       scope_note: 'Personal executions are shown separately in corporation mode. Shared cost basis does not make the personal executions division revenue.' };
   }
 }

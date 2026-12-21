@@ -1,11 +1,12 @@
 {
   "name": "eve-market-mcp",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=24" },
   "scripts": {
     "start": "node src/index.js",
+    "worker": "node src/index.js worker",
     "login": "node src/index.js login",
     "logout": "node src/index.js logout",
     "test": "node --test --test-isolation=none test/*.test.js"

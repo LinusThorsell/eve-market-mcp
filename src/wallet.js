@@ -130,19 +130,31 @@ export class Wallet {
       }
       if (overlap && !fromId) break;
     }
+    if (!fromId) this.recordSource(owner, 'transactions', freshness);
     return { freshness, next_from_id: cursor ?? null, source_window_exhausted: exhausted };
+  }
+
+  recordSource(owner, kind, freshness) {
+    if (!freshness?.last_checked || !this.store.set) return;
+    const key = `private:ledger-source:${owner}:${kind}`;
+    if ((this.store.get(key)?.last_checked ?? '') >= freshness.last_checked) return;
+    this.store.transaction(() => {
+      if ((this.store.get(key)?.last_checked ?? '') < freshness.last_checked) this.store.set(key, freshness);
+    });
   }
 
   async syncJournal(character) {
     const options = this.options(character, time.hour);
     const result = await this.esi.array(this.activityPath(character, 'journal'), {}, { ...options, paginated: true, idField: 'id', maxPages: 40 });
     const owner = this.owner(character);
-    const entries = result.data.map((entry) => [String(entry.id), { ...entry, id: String(entry.id) }]);
+    const observed = new Date().toISOString();
+    const entries = result.data.map((entry) => [String(entry.id), { ...entry, id: String(entry.id), first_observed_at: observed }]);
     this.sso.session(options.requiredScope, character.id);
     if (!this.store.hasAllHistory(owner, 'journal', entries)) this.store.transaction(() => {
       this.sso.session(options.requiredScope, character.id);
       this.store.retain(owner, 'journal', entries);
     });
+    this.recordSource(owner, 'journal', result.freshness);
     return result.freshness;
   }
 

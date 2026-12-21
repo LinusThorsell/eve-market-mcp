@@ -42,7 +42,7 @@ export class State {
       CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS request_queue (
         id INTEGER PRIMARY KEY AUTOINCREMENT, request_key TEXT NOT NULL, background INTEGER NOT NULL,
-        history INTEGER NOT NULL, expires INTEGER NOT NULL
+        history INTEGER NOT NULL, expires INTEGER NOT NULL, regional INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS request_permit (
         id INTEGER PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, background INTEGER NOT NULL, expires INTEGER NOT NULL
@@ -54,7 +54,20 @@ export class State {
         region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, expires INTEGER NOT NULL, fresh_until INTEGER NOT NULL,
         status TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (region_id, type_id)
       );
+      CREATE TABLE IF NOT EXISTS market_history_universe (
+        region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, priority REAL NOT NULL, PRIMARY KEY (region_id, type_id)
+      );
+      CREATE TABLE IF NOT EXISTS market_history_priority (
+        region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, weight INTEGER NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (region_id, type_id)
+      );
     `);
+    if (!this.cacheDb.prepare("SELECT 1 FROM pragma_table_info('request_queue') WHERE name = 'regional'").get()) {
+      this.transaction(() => {
+        if (!this.cacheDb.prepare("SELECT 1 FROM pragma_table_info('request_queue') WHERE name = 'regional'").get()) {
+          this.cacheDb.exec('ALTER TABLE request_queue ADD COLUMN regional INTEGER NOT NULL DEFAULT 0');
+        }
+      }, this.cacheDb);
+    }
     this.db.exec(`
       PRAGMA secure_delete = ON;
       CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL);
@@ -66,6 +79,11 @@ export class State {
       );
       CREATE INDEX IF NOT EXISTS trading_observations ON trade_history(kind)
         WHERE kind IN ('competition', 'portfolio_snapshot', 'inventory_observation', 'quote_observation');
+      CREATE TABLE IF NOT EXISTS trading_event_stream (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, event_id TEXT NOT NULL,
+        observed_at TEXT NOT NULL, value TEXT NOT NULL, UNIQUE (owner, event_id)
+      );
+      CREATE INDEX IF NOT EXISTS trading_events_owner_sequence ON trading_event_stream(owner, sequence);
     `);
     for (const db of [this.db, this.cacheDb]) {
       db.prepare('DELETE FROM state WHERE expires > 0 AND expires < ?').run(Date.now() - 30 * time.day);
@@ -121,9 +139,22 @@ export class State {
     }
   }
 
-  enqueueEsi(key, background, history, expires) {
-    return this.cacheDb.prepare('INSERT INTO request_queue (request_key, background, history, expires) VALUES (?, ?, ?, ?)')
-      .run(key, Number(background), Number(history), expires).lastInsertRowid;
+  readSnapshot(work) {
+    if (this.db.isTransaction) return work();
+    this.db.exec('BEGIN DEFERRED');
+    try {
+      const value = work();
+      this.db.exec('COMMIT');
+      return value;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  enqueueEsi(key, background, history, expires, regional = false) {
+    return this.cacheDb.prepare('INSERT INTO request_queue (request_key, background, history, expires, regional) VALUES (?, ?, ?, ?, ?)')
+      .run(key, Number(background), Number(history), expires, Number(regional)).lastInsertRowid;
   }
 
   promoteEsi(id) {
@@ -145,7 +176,7 @@ export class State {
         SELECT q.id, q.request_key, q.history, q.background FROM request_queue q
         WHERE q.expires > ? AND q.history <= ? AND q.background <= ?
           AND NOT EXISTS (SELECT 1 FROM request_permit p WHERE p.request_key = q.request_key AND p.expires > ?)
-        ORDER BY q.background, q.id LIMIT 1
+        ORDER BY q.background, q.regional DESC, q.id LIMIT 1
       `).get(at, Number(pace.history_at <= at), Number((active.background ?? 0) < backgroundConcurrency), at);
     };
     if (nextInLine(now)?.id !== id) return false;
@@ -178,7 +209,12 @@ export class State {
     const active = counts('request_permit');
     return { foreground: waiting.foreground ?? 0, background: waiting.background ?? 0,
       in_flight_foreground: active.foreground ?? 0, in_flight_background: active.background ?? 0,
-      max_in_flight: esiConcurrency, max_in_flight_background: backgroundConcurrency };
+      max_in_flight: esiConcurrency, max_in_flight_background: backgroundConcurrency,
+      waiting_regional: this.cacheDb.prepare('SELECT COUNT(*) AS count FROM request_queue WHERE regional = 1 AND expires > ?').get(now).count };
+  }
+
+  regionalActive(now = Date.now()) {
+    return this.get('market-scan:active')?.until > now;
   }
 
   databaseModes() {
@@ -252,6 +288,58 @@ export class State {
     return this.cacheDb.prepare('SELECT DISTINCT region_id FROM market_history_index').all().map(({ region_id }) => region_id);
   }
 
+  saveMarketUniverse(region, generation, products) {
+    const key = `market-index:universe:${region}`;
+    this.transaction(() => {
+      if (this.get(key)?.generation === generation) return;
+      this.cacheDb.prepare('DELETE FROM market_history_universe WHERE region_id = ?').run(region);
+      const insert = this.cacheDb.prepare('INSERT INTO market_history_universe VALUES (?, ?, ?)');
+      for (const [type, weight] of products) insert.run(region, type, weight);
+      this.set(key, { generation, size: products.size });
+    }, this.cacheDb);
+  }
+
+  prioritizeMarketHistory(region, types, weight) {
+    if (!types.length) return;
+    const now = Date.now();
+    const until = now + time.day;
+    this.transaction(() => {
+      const insert = this.cacheDb.prepare(`INSERT INTO market_history_priority VALUES (?, ?, ?, ?)
+        ON CONFLICT(region_id, type_id) DO UPDATE SET weight = excluded.weight, until = excluded.until
+        WHERE market_history_priority.until <= ? OR excluded.weight > market_history_priority.weight
+          OR (market_history_priority.weight = excluded.weight AND market_history_priority.until < ?)`);
+      for (const type of types) insert.run(region, type, weight, until, now, now + time.hour);
+    }, this.cacheDb);
+  }
+
+  marketHistoryWork(region, now, limit = 48) {
+    const select = (order, size) => this.cacheDb.prepare(`
+      SELECT u.type_id FROM market_history_universe u
+      LEFT JOIN market_history_index h ON h.region_id = u.region_id AND h.type_id = u.type_id
+      LEFT JOIN market_history_priority p ON p.region_id = u.region_id AND p.type_id = u.type_id AND p.until > ?
+      WHERE u.region_id = ? AND (h.expires IS NULL OR h.expires <= ?)
+      ORDER BY ${order} LIMIT ?
+    `).all(now, region, now, size).map(({ type_id }) => type_id);
+    const broad = select('COALESCE(h.expires, 0), u.type_id', Math.max(1, Math.floor(limit / 4)));
+    const relevant = select('COALESCE(p.weight, 0) DESC, u.priority DESC, COALESCE(h.expires, 0), u.type_id', limit);
+    // Interleave a quarter of slots for overdue and unseen items, independent of spread and priority.
+    const result = new Set();
+    for (let i = 0; result.size < limit && (i < relevant.length || Math.floor(i / 3) < broad.length); i++) {
+      if (i % 3 === 0 && broad[Math.floor(i / 3)] !== undefined) result.add(broad[Math.floor(i / 3)]);
+      if (result.size < limit && relevant[i] !== undefined) result.add(relevant[i]);
+    }
+    return [...result].map((type_id) => ({ type_id }));
+  }
+
+  marketUniverseCoverage(region, now) {
+    return this.cacheDb.prepare(`SELECT count(*) AS eligible, count(h.type_id) AS examined,
+      count(*) FILTER(WHERE h.status = 'available' AND h.fresh_until > ?) AS fresh,
+      count(*) FILTER(WHERE h.status = 'available' AND h.fresh_until <= ?) AS stale,
+      count(*) FILTER(WHERE h.status IN ('empty','missing')) AS no_usable_history
+      FROM market_history_universe u LEFT JOIN market_history_index h ON u.region_id = h.region_id AND u.type_id = h.type_id
+      WHERE u.region_id = ?`).get(now, now, region);
+  }
+
   marketIndexLease(region, job, now) {
     return this.transaction(() => {
       const current = this.get(`market-index:job:${region}`);
@@ -281,6 +369,37 @@ export class State {
   history(owner, kind) {
     return this.db.prepare('SELECT value FROM trade_history WHERE owner = ? AND kind = ?').all(owner, kind)
       .map(({ value }) => JSON.parse(value));
+  }
+
+  recentSalesByDay(owner, station, since) {
+    return this.db.prepare(`SELECT json_extract(value, '$.type_id') AS type_id,
+      substr(json_extract(value, '$.date'), 1, 10) AS day, SUM(json_extract(value, '$.quantity')) AS units
+      FROM trade_history WHERE owner = ? AND kind = 'transaction'
+        AND json_extract(value, '$.date') >= ? AND CAST(json_extract(value, '$.location_id') AS TEXT) = ?
+        AND json_extract(value, '$.is_buy') = 0 AND COALESCE(json_extract(value, '$.is_personal'), 1) <> 0
+      GROUP BY type_id, day ORDER BY type_id, units`).all(owner, since, String(station));
+  }
+
+  eventPage(owner, events, cursor, since, limit, epoch) {
+    const seen = new Set(this.db.prepare('SELECT event_id FROM trading_event_stream WHERE owner = ?').all(owner).map(({ event_id }) => event_id));
+    const unseen = events.filter(({ event_id }) => !seen.has(event_id));
+    return this.transaction(() => {
+      if ((this.get('auth:epoch') ?? 0) !== epoch) throw new UserError('EVE authorization changed during event synchronization.',
+        { code: 'AUTHORIZATION_CHANGED' });
+      const insert = this.db.prepare('INSERT OR IGNORE INTO trading_event_stream (owner,event_id,observed_at,value) VALUES (?,?,?,?)');
+      for (const event of unseen) insert.run(owner, event.event_id, event.observed_at, JSON.stringify(event));
+      const high = this.db.prepare('SELECT COALESCE(max(sequence),0) AS highest FROM trading_event_stream WHERE owner = ?').get(owner).highest;
+      const baseline = cursor?.baseline ?? high;
+      const after = cursor?.sequence ?? 0;
+      const legacy = cursor?.at ?? null;
+      const rows = this.db.prepare(`SELECT sequence,value FROM trading_event_stream WHERE owner = ? AND sequence > ?
+        AND (sequence > ? OR (observed_at >= ? AND (? IS NULL OR observed_at > ? OR event_id > ?) ))
+        ORDER BY sequence LIMIT ?`)
+        .all(owner, after, baseline, since, legacy, legacy, cursor?.event_id ?? '', limit + 1);
+      const records = rows.slice(0, limit);
+      return { rows: records.map(({ value }) => JSON.parse(value)), baseline,
+        sequence: records.at(-1)?.sequence ?? Math.max(high, after), has_more: rows.length > limit };
+    });
   }
 
   hasHistory(owner, kind, id) {
@@ -357,8 +476,9 @@ export class State {
       this.set('auth:epoch', (this.get('auth:epoch') || 0) + 1);
       this.remove('character');
       this.db.exec(`DELETE FROM state WHERE key GLOB 'private:scan-cursor:*' OR key GLOB 'private:event-cursor:*'
-        OR key GLOB 'private:competition:*' OR key GLOB 'private:inventory-observation:*' OR key GLOB 'private:order-observations:*'`);
-      this.db.exec("DELETE FROM state WHERE key GLOB 'auth:*:*'; DELETE FROM trade_history;");
+        OR key GLOB 'private:competition:*' OR key GLOB 'private:inventory-observation:*'
+        OR key GLOB 'private:order-observations:*' OR key GLOB 'private:ledger-source:*'`);
+      this.db.exec("DELETE FROM state WHERE key GLOB 'auth:*:*'; DELETE FROM trade_history; DELETE FROM trading_event_stream;");
       this.db.prepare("DELETE FROM state WHERE key GLOB 'private:*' AND expires <= ?").run(Date.now());
       // Drop private data while keeping CCP's expiry if the same character logs back in.
       this.db.exec(`

@@ -22,16 +22,16 @@ function visibleOrder(order) {
 }
 
 export class Market {
-  constructor(esi, sso, universe, store) {
+  constructor(esi, sso, universe, store, scheduling) {
     this.esi = esi;
     this.sso = sso;
     this.universe = universe;
     this.store = store;
     this.indexes = new WeakMap();
-    this.regional = store ? new RegionalSnapshots(store, (region, onProgress) =>
+    this.regional = store ? new RegionalSnapshots(store, (region, onProgress, plan) =>
       esi.array(regionalOrders(region), { order_type: 'all' }, {
-        fallback: 5 * time.minute, paginated: true, maxPages: 650, background: true, parallel: 4, onProgress,
-      })) : null;
+        fallback: 5 * time.minute, paginated: true, maxPages: 650, background: true, regional: true, parallel: 4, onProgress, ...plan,
+      }), scheduling) : null;
   }
 
   bulkCached(regionId) {
@@ -59,6 +59,10 @@ export class Market {
       }
       return { ...cached, data: this.indexes.get(cached.data).get(typeId) ?? [] };
     }
+    return this.itemBook(typeId, regionId);
+  }
+
+  itemBook(typeId, regionId) {
     return this.esi.array(regionalOrders(regionId), { order_type: 'all', type_id: typeId }, {
       fallback: 5 * time.minute, paginated: true,
     });
@@ -68,7 +72,7 @@ export class Market {
     const local = data.filter((order) => order.location_id === location);
     const remote = data.filter((order) => order.is_buy_order && order.location_id !== location
       && (['region', 'solarsystem'].includes(order.range) || /^\d+$/.test(order.range || '')));
-    if (!remote.length) return { orders: local, unresolved: 0 };
+    if (!remote.length) return { orders: local, unresolved: 0, unresolved_orders: [] };
 
     let system = targetSystem ?? local.find((order) => order.system_id)?.system_id;
     if (!system && /^6\d{7}$/.test(location)) {
@@ -77,13 +81,13 @@ export class Market {
         station = await this.universe.station(location);
       } catch (error) {
         if (!(error instanceof UserError)) throw error;
-        return { orders: local, unresolved: remote.length };
+        return { orders: local, unresolved: remote.length, unresolved_orders: remote };
       }
       if (station.region_id !== region) throw new UserError('The selected station is in a different region.');
       system = station.system_id;
     }
-    if (!system) return { orders: local, unresolved: remote.length };
-    let unresolved = 0;
+    if (!system) return { orders: local, unresolved: remote.length, unresolved_orders: remote };
+    const unresolved = [];
     const ranged = [];
     for (const order of remote) {
       if (order.range === 'region' || system === order.system_id) local.push(order);
@@ -97,17 +101,17 @@ export class Market {
           }));
         }
         const request = routes.get(pair);
-        if (request == null) unresolved++;
+        if (request == null) unresolved.push(order);
         else ranged.push({ order, request });
-      } else unresolved += 1;
+      } else unresolved.push(order);
     }
     await Promise.all(new Set(ranged.map(({ request }) => request)));
     for (const { order, request } of ranged) {
       const jumps = await request;
-      if (jumps == null) unresolved++;
+      if (jumps == null) unresolved.push(order);
       else if (jumps <= Number(order.range)) local.push(order);
     }
-    return { orders: local, unresolved };
+    return { orders: local, unresolved: unresolved.length, unresolved_orders: unresolved };
   }
 
   summarizeBook(orders, type_id, region_id, location_id, freshness, limit, unresolved = 0) {
@@ -177,7 +181,7 @@ export class Market {
     };
   }
 
-  async characterOrders(character, historical) {
+  async characterOrders(character, historical, { includeAllDivisions = false } = {}) {
     const suffix = historical ? 'history/' : '';
     const corporate = Boolean(character.corporation_id);
     const path = corporate ? `/corporations/${character.corporation_id}/orders/${suffix}` : `/characters/${character.id}/orders/${suffix}`;
@@ -186,7 +190,11 @@ export class Market {
       characterId: character.id, requiredScope, fallback: historical ? time.hour : 20 * time.minute,
       paginated: historical || corporate, maxPages: corporate ? 40 : undefined,
     });
-    if (corporate) result.data = result.data.filter((row) => String(row.issued_by) === character.id && row.wallet_division === character.wallet_division);
+    if (corporate) {
+      const issued = result.data.filter((row) => String(row.issued_by) === character.id);
+      if (includeAllDivisions) result.issued_in_corporation = issued;
+      result.data = issued.filter((row) => row.wallet_division === character.wallet_division);
+    }
     if (this.store) {
       const saved = this.sso.session(requiredScope, character.id);
       const owner = orderHistoryOwner({ ...character, clientId: saved.clientId });

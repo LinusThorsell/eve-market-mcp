@@ -77,9 +77,8 @@ globalThis.fetch = async (url, options) => {
         { ...bid, order_id: 87657, price: 3.9, volume_remain: 200, min_volume: 60 },
         { ...bid, order_id: 87658, price: 3.5, volume_remain: 200 },
       ];
-      return Response.json(type ? [sell, otherSell, ...bids] : [sell, otherSell, ...bids,
-        { ...pyerite, order_id: 99000 }, { ...pyerite, order_id: 99001, is_buy_order: true, price: 10 },
-      ]);
+      const pyeriteBook = [{ ...pyerite, order_id: 99000 }, { ...pyerite, order_id: 99001, is_buy_order: true, price: 10 }];
+      return Response.json(type === '35' ? pyeriteBook : type ? [sell, otherSell, ...bids] : [sell, otherSell, ...bids, ...pyeriteBook]);
     }
     assert.equal(url.pathname, '/markets/10000002/history/');
     const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);

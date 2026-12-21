@@ -73,7 +73,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     tool('eve_market_book', { type_ids: [34], location_ids: ['60003760'] }),
     tool('eve_wallet_balance', { wallet_division: 2 }),
     tool('eve_wallet_transactions', { wallet_division: 2, side: 'sell' }),
-    tool('eve_trading_portfolio', { wallet_division: 2 }),
+    tool('eve_trading_portfolio', { wallet_division: 2, include_personal_cost_basis: true }),
     tool('eve_character_orders', { wallet_division: 2 }),
     tool('eve_list_characters', { include_corporation_roles: true }),
     tool('eve_list_characters', { include_corporation_roles: true, character_id: 456 }),
@@ -87,15 +87,15 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     tool('eve_health', {}),
     tool('eve_review_orders', { wallet_division: 2, include_profitability: true, limit: 2 }),
     tool('eve_trading_positions', { wallet_division: 2, include_market_history: false }),
-    tool('eve_trading_performance', { wallet_division: 2, period: '7d' }),
+    tool('eve_trading_performance', { wallet_division: 2, period: '7d', include_personal_cost_basis: true }),
     tool('eve_route', { origin_id: 30000142, destination_id: 30002187, preference: 'Safer' }),
     tool('eve_route', { origin_id: 30000142, destination_id: 30002187, preference: 'LessSecure' }),
     tool('eve_route', { origin_id: 30000142, destination_id: 30000142 }),
     tool('eve_route', { origin_id: 30000142, destination_id: 30000001 }),
     tool('eve_review_orders', { wallet_division: 2, limit: 2, detail: 'summary' }),
     tool('eve_trading_positions', { wallet_division: 2, include_market_history: false, detail: 'summary' }),
-    tool('eve_trading_portfolio', { wallet_division: 2, detail: 'summary' }),
-    tool('eve_trading_performance', { wallet_division: 2, period: '7d', detail: 'summary' }),
+    tool('eve_trading_portfolio', { wallet_division: 2, detail: 'summary', include_personal_cost_basis: true }),
+    tool('eve_trading_performance', { wallet_division: 2, period: '7d', detail: 'summary', include_personal_cost_basis: true }),
     tool('eve_trading_brief', { wallet_division: 2, include_opportunities: false }),
     tool('eve_trading_events', { wallet_division: 2 }),
     tool('eve_allocate_trading_budget', { wallet_division: 2, budget: 800000, reserve_isk: 200000, max_new_orders: 4 }),
@@ -205,6 +205,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(portfolio.order_changes.terminal_state_counts.cancelled, 1);
   assert.equal(resultAt(17).net_profit_isk, 8600);
   const defaultListing = resultAt(18);
+  assert.equal(defaultListing.trading_profiles[0].name, 'jita-trading');
   const activeCharacter = defaultListing.characters.find(({ id }) => id === '123');
   assert.equal(activeCharacter.active, true);
   assert.equal(activeCharacter.corporation_affiliation.corporation_id, 90000001);
@@ -295,6 +296,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   const plan = firstPlan.selected.length ? firstPlan : run([requests[0], requests[1], requests[54]]).get(2).result.structuredContent;
   assert.ok(plan.total_committed_isk <= 600000);
   assert.equal(plan.selected[0]?.type_id, 35, JSON.stringify(plan));
+  assert.equal(plan.selected[0]?.validation?.validation_status, 'freshly_validated');
   assert.equal(resultAt(55).wallets.length, 2);
   assert.equal(resultAt(55).combined_available_cash_isk, 3734567.89);
   assert.ok(resultAt(55).transactions.some(({ transaction_id, wallet }) => transaction_id === '2000' && wallet.mode === 'personal'));

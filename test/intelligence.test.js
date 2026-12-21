@@ -200,9 +200,9 @@ test('brief returns cash and its other sections when a portfolio dependency fail
   };
   const portfolio = { summarize: async () => { throw new UserError('Blocked', { code: 'ESI_BACKOFF' }); },
     reviewOrders: async () => ({ reviews: [] }) };
-  const workflow = new TradingWorkflow(portfolio, { scan: async () => ({ status: 'enriching_index', items: [],
-    watchlist: [{ type_id: 54779, name: 'BlastShot', reason: 'base_case_profitability' }] }) },
-    wallet, { skills: async () => ({ market_order_slots: { available: 4 } }) });
+  const workflow = new TradingWorkflow(portfolio, {}, wallet, { skills: async () => ({ market_order_slots: { available: 4 } }) });
+  workflow.allocate = async () => ({ status: 'enriching_index', selected: [],
+    watchlist: [{ type_id: 54779, name: 'BlastShot', reason: 'base_case_profitability' }] });
   const brief = await workflow.brief();
   assert.equal(brief.available_cash_isk, 10);
   assert.equal(brief.order_slots.available, 4);

@@ -374,7 +374,7 @@ test('a cold regional scan yields to interactive reads and refreshes the last co
   assert.equal(market.scanStatus(10000002).snapshot_stale, false);
 });
 
-test('collects and refreshes 427 Forge pages, serves the last complete generation, and reopens it after restart', async (t) => {
+test('collects 427 Forge pages and completes three scheduled refreshes with foreground work and a restart', async (t) => {
   const { state, peer, directory } = fixture(t);
   const region = 10000002;
   const pageCount = 427;
@@ -397,7 +397,7 @@ test('collects and refreshes 427 Forge pages, serves the last complete generatio
   const release = Promise.withResolvers();
   const metrics = new Metrics();
   const starts = [];
-  const pages = [[], []];
+  const pages = [[], [], [], []];
   let generation = 0;
   let active = 0;
   let peak = 0;
@@ -433,9 +433,10 @@ test('collects and refreshes 427 Forge pages, serves the last complete generatio
     route: async () => ({ jumps: 2 }),
     itemNames: async (ids) => ({ names: new Map(ids.map((id) => [id, String(id)])), error: null }),
   };
-  const market = new Market(a, null, universe, state);
+  const market = new Market(a, null, universe, state, { scheduledRegions: [region] });
   const other = new Market(b, null, universe, peer);
-  const cold = await market.regional.start(region);
+  market.regional.maintain();
+  const cold = await market.regional.jobs.get(region);
   assert.equal(cold.data.length, pageCount - 1 + firstPage.length);
   assert.equal(market.scanStatus(region).pages_completed, pageCount);
   assert.equal(market.scanStatus(region).snapshot_complete, true);
@@ -446,6 +447,8 @@ test('collects and refreshes 427 Forge pages, serves the last complete generatio
   assert.equal(stale.snapshot_id, cold.snapshot_id);
   assert.equal(stale.freshness.stale, true);
   await held.promise;
+  await assert.rejects(() => b.read('/markets/10000002/history/', { type_id: 35 },
+    { fallback: time.day, history: true, background: true }), { code: 'ESI_BACKGROUND_DEFERRED' });
   assert.equal(market.scanStatus(region).status, 'collecting');
   assert.equal(market.scanStatus(region).snapshot_complete, true);
   assert.equal(other.regional.start(region), null);
@@ -489,6 +492,15 @@ test('collects and refreshes 427 Forge pages, serves the last complete generatio
   assert.equal(refreshed.data.length, cold.data.length);
   assert.equal(refreshed.data.at(-1).order_id, '200427');
   assert.equal(peak, 4);
+  let latest = refreshed;
+  for (generation = 2; generation <= 3; generation++) {
+    t.mock.timers.tick(start + generation * interval + 1 - Date.now());
+    market.regional.maintain();
+    latest = await market.regional.jobs.get(region);
+    assert.equal(latest.data.length, cold.data.length);
+    assert.equal(latest.freshness.last_modified, new Date(start + generation * interval).toISOString());
+  }
+  assert.equal(market.scanStatus(region).consecutive_successful_refreshes, 4);
   assert.ok(starts.every((at, i) => !i || at - starts[i - 1] >= esiStartInterval));
   assert.ok(pages.every((calls) => calls.length === pageCount && new Set(calls).size === pageCount));
   const reopened = new State(directory);
@@ -501,9 +513,9 @@ test('collects and refreshes 427 Forge pages, serves the last complete generatio
     assert.ok(status.pages_per_second > 0);
     assert.ok(status.last_successful_snapshot_at);
     const pointBook = await restarted.regionBook(35, region);
-    assert.equal(pointBook.snapshot_id, refreshed.snapshot_id);
+    assert.equal(pointBook.snapshot_id, latest.snapshot_id);
     assert.equal(pointBook.data.length, 3);
-    assert.deepEqual(await restarted.bulkRegion(region), refreshed);
+    assert.deepEqual(await restarted.bulkRegion(region), latest);
   } finally {
     reopened.close();
   }
@@ -517,7 +529,7 @@ test('a late regional start waits for the cache boundary and automatically retri
     state.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  const boundary = start + 60 * time.second;
+  const boundary = start + 203 * time.second;
   const config = { userAgent: contact };
   let requests = 0;
   const esi = new Esi(config, state, null, async () => {
@@ -529,15 +541,16 @@ test('a late regional start waits for the cache boundary and automatically retri
     } });
   });
   const region = 10000002;
-  const snapshots = new RegionalSnapshots(state, (id, onProgress) => esi.array(`/markets/${id}/orders/`, { order_type: 'all' },
-    { fallback: 5 * time.minute, paginated: true, maxPages: 650, parallel: 4, background: true, onProgress }));
+  const snapshots = new RegionalSnapshots(state, (id, onProgress, plan) => esi.array(`/markets/${id}/orders/`, { order_type: 'all' },
+    { fallback: 5 * time.minute, paginated: true, maxPages: 650, parallel: 4, background: true, onProgress, ...plan }));
   assert.equal(await snapshots.start(region), null);
   const failed = snapshots.status(region);
   assert.equal(failed.last_error.error_code, 'ESI_SNAPSHOT_WINDOW');
   assert.equal(failed.next_poll_at, new Date(boundary).toISOString());
   assert.equal(failed.snapshot_complete, false);
   assert.equal(requests, 1);
-  t.mock.timers.tick(59_999);
+  assert.ok(failed.estimated_collection_seconds > 203);
+  t.mock.timers.tick(202_999);
   assert.equal(requests, 1);
   t.mock.timers.tick(1);
   const result = await snapshots.jobs.get(region);

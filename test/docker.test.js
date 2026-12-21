@@ -22,13 +22,13 @@ test('starts the tunnel by default and isolates its runtime key from EVE command
   const tunnel = run([]);
   assert.equal(tunnel.status, 0, tunnel.stderr);
   assert.deepEqual(tunnel.stdout.trim().split('\n'), [
-    'run', '--mcp.command=eve-market stdio', '--mcp.stdio-send-initialized-notification', '--health.listen-addr=127.0.0.1:8080',
+    '/app/src/container.js', 'tunnel-client', 'run', '--mcp.command=eve-market stdio', '--mcp.stdio-send-initialized-notification', '--health.listen-addr=127.0.0.1:8080',
     '--control-plane.api-key=env:CONTROL_PLANE_API_KEY', 'tunnel-key=set',
   ]);
-  for (const args of [['stdio'], ['login'], ['logout']]) {
+  for (const args of [['stdio'], ['worker'], ['login'], ['logout']]) {
     const result = run(args);
     assert.equal(result.status, 0, result.stderr);
-    const argv = { stdio: [], login: ['login', '--manual'], logout: ['logout'] }[args[0]];
+    const argv = { stdio: [], worker: ['worker'], login: ['login', '--manual'], logout: ['logout'] }[args[0]];
     assert.deepEqual(result.stdout.trim().split('\n'), ['/app/src/index.js', ...argv, 'tunnel-key=']);
   }
   const extended = run(['login', '--with-skills-and-assets']);

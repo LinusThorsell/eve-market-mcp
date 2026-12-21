@@ -180,7 +180,7 @@ export class Character {
     });
   }
 
-  async fetchTradingAssets(account) {
+  async fetchTradingAssets(account, includeCorporationStock = false) {
     const personal = await this.fetchAssets(account.id);
     if (!account.corporation_id) return { ...personal, corporation_deliveries: null };
     try {
@@ -190,7 +190,9 @@ export class Character {
       });
       const owned = new Set(personal.data.map(({ item_id }) => item_id));
       const deliveries = corporate.data.filter((asset) => asset.location_flag === 'CorpDeliveries' && !owned.has(asset.item_id));
-      return { ...personal, data: personal.data.concat(deliveries), corporation_deliveries: { status: 'available', freshness: corporate.freshness } };
+      return { ...personal, data: personal.data.concat(deliveries), corporation_deliveries: { status: 'available', freshness: corporate.freshness },
+        ...(includeCorporationStock && { corporateStock: corporate.data.filter((asset) =>
+          asset.location_flag !== 'CorpDeliveries' && !owned.has(asset.item_id)) }) };
     } catch (error) {
       if (!(error instanceof UserError)) throw error;
       return { ...personal, corporation_deliveries: { status: 'unavailable', freshness: null, error: error.message } };
@@ -245,23 +247,24 @@ export class Character {
     return { queues };
   }
 
-  retainedInventoryBasis(character) {
+  retainedInventoryBasis(character, shared = false) {
     const records = character.corporation_id || character.scopes?.includes(walletScope) ? this.wallet.records(character) : null;
-    const personal = this.wallet.personalRecords(character);
+    const personal = shared ? this.wallet.personalRecords(character) : null;
     if (!records?.transactions.length && !personal?.transactions.length) return { lots: null, personal };
     const active = this.wallet.store.history(orderHistoryOwner(character), 'active_orders').sort((a, b) => b.at.localeCompare(a.at))[0];
     const fifo = reconcile(records.transactions, records.journal, new Date().toISOString(), personal);
     return { lots: reserveListingBasis(fifo.lots, active?.orders ?? []).rest, personal };
   }
 
-  async assets({ type_id, location_id, character_id, wallet, wallet_division, rank_by_reference_value = false, limit = 25, offset = 0 }) {
+  async assets({ type_id, location_id, character_id, wallet, wallet_division, include_personal_cost_basis = false,
+    include_corporation_inventory = false, rank_by_reference_value = false, limit = 25, offset = 0 }) {
     const walletInput = { character_id, wallet, wallet_division };
     const character = this.wallet.usesCorporation(walletInput) ? await this.wallet.account(walletInput) : this.sso.session(assetsScope, character_id);
     this.sso.session(assetsScope, character.id);
     const { id, name } = character;
-    const { data, freshness, corporation_deliveries } = await this.fetchTradingAssets(character);
+    const { data, freshness, corporation_deliveries, corporateStock } = await this.fetchTradingAssets(character, include_corporation_inventory);
     const groups = groupAssets(data, type_id, location_id);
-    const { lots: basis, personal: personalRecords } = this.retainedInventoryBasis(character);
+    const { lots: basis, personal: personalRecords } = this.retainedInventoryBasis(character, include_personal_cost_basis);
     let priceFreshness = null;
     if ((rank_by_reference_value || basis?.size) && groups.length) {
       const prices = await this.esi.array('/markets/prices/', {}, { fallback: time.day });
@@ -292,7 +295,10 @@ export class Character {
     groups.sort((a, b) => (rank_by_reference_value ? (b.reference_packaged_stock_value_isk ?? -1) - (a.reference_packaged_stock_value_isk ?? -1) : 0)
       || b.total_quantity - a.total_quantity || a.type_id - b.type_id || String(a.location_id).localeCompare(String(b.location_id)));
     const visible = groups.slice(offset, offset + limit);
-    const { names, error } = await this.universe.itemNames(visible.map((row) => row.type_id));
+    const corpGroups = corporateStock ? groupAssets(corporateStock, type_id, location_id)
+      .sort((a, b) => a.type_id - b.type_id || String(a.location_id).localeCompare(String(b.location_id))) : [];
+    const otherStock = corpGroups.slice(offset, offset + limit);
+    const { names, error } = await this.universe.itemNames([...visible, ...otherStock].map((row) => row.type_id));
     return {
       character: { id, name }, freshness, reference_price_freshness: priceFreshness,
       holding_scope: corporation_deliveries?.status === 'available' ? 'Character personal inventory and corporation-wide Market Deliveries' : 'Character personal inventory',
@@ -301,10 +307,19 @@ export class Character {
       total_matching_groups: groups.length, next_offset: offset + limit < groups.length ? offset + limit : null,
       name_lookup_error: error,
       inventory: visible.map((row) => ({ ...row, name: names.get(row.type_id) ?? null })),
+      ...(include_corporation_inventory && { corporation_inventory: {
+        status: corporateStock ? 'available' : corporation_deliveries?.status ?? 'not_selected',
+        freshness: corporation_deliveries?.freshness ?? null, total_matching_groups: corpGroups.length,
+        next_offset: offset + limit < corpGroups.length ? offset + limit : null,
+        scope: 'Corporation-owned non-delivery inventory. Wallet division and acquisition basis are unverified.',
+        inventory: otherStock.map(({ type_id, location_id, location_type, total_quantity, singleton_quantity }) => ({
+          type_id, name: names.get(type_id) ?? null, location_id, location_type, total_quantity, singleton_quantity })),
+      } }),
     };
   }
 
-  async value({ type_id, location_id, region_id, quantity, character_id, wallet, wallet_division, faction_standing, corporation_standing, broker_fee_percent }) {
+  async value({ type_id, location_id, region_id, quantity, character_id, wallet, wallet_division, faction_standing, corporation_standing,
+    broker_fee_percent, include_personal_cost_basis = false }) {
     const walletInput = { character_id, wallet, wallet_division };
     const account = this.wallet.usesCorporation(walletInput) ? await this.wallet.account(walletInput) : this.sso.session(assetsScope, character_id);
     const { id, name } = account;
@@ -340,7 +355,7 @@ export class Character {
       ...estimateProceeds(bestAsk * units, fees.sales_tax_percent, broker),
     } : null;
     const take = sellToBids(bids, units, fees.sales_tax_percent);
-    const { lots } = this.retainedInventoryBasis(account);
+    const { lots } = this.retainedInventoryBasis(account, include_personal_cost_basis);
     const locations = new Set(allStacks.filter(packagedTradingStock).map((group) => group.location_id));
     const acquisition = locations.size === 1 && lots ? inventoryBasis(lots.get(type_id), units) : null;
     const covered = acquisition && take.quantity_covered ? inventoryBasis(lots.get(type_id), take.quantity_covered) : null;
