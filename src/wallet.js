@@ -1,103 +1,14 @@
 import { corporationWalletScope, time, UserError, walletScope } from './config.js';
 
-const feeTypes = new Set(['brokers_fee', 'transaction_tax', 'market_provider_tax']);
-const cents = (isk) => Math.round(100 * isk);
-const oldestFirst = (a, b) => Date.parse(a.date) - Date.parse(b.date)
-  || String(a.transaction_id ?? a.id).length - String(b.transaction_id ?? b.id).length
-  || String(a.transaction_id ?? a.id).localeCompare(String(b.transaction_id ?? b.id));
+import { oldestFirst } from './ledger.js';
+
+export { inventoryBasis, reconcile } from './ledger.js';
 
 export function sinceDate(since, days = 1) {
   if (!since) return new Date(Date.now() - days * time.day).toISOString();
   const parsed = Date.parse(since);
   if (!Number.isFinite(parsed) || parsed > Date.now()) throw new UserError('Provide a past ISO date or timestamp.');
   return new Date(parsed).toISOString();
-}
-
-function walletFees(transactions, journal, since) {
-  const linked = new Map();
-  const tradeIds = new Set(transactions.flatMap((trade) => [trade.transaction_id, trade.journal_ref_id]).map(String));
-  const period = { broker_fees_isk: 0, sales_taxes_isk: 0, provider_fees_isk: 0, net_escrow_movements_isk: 0, identified_relisting_fees_isk: 0 };
-  for (const entry of journal) {
-    const fee = feeTypes.has(entry.ref_type);
-    if (fee && entry.context_id_type === 'market_transaction_id' && tradeIds.has(String(entry.context_id))) {
-      const key = String(entry.context_id);
-      linked.set(key, (linked.get(key) || 0) - cents(entry.amount ?? 0));
-    }
-    if (entry.date < since) continue;
-    const amount = entry.amount ?? 0;
-    if (entry.ref_type === 'brokers_fee') {
-      period.broker_fees_isk -= amount;
-      if (/\b(?:relist(?:ing|ed)?|modif(?:ied|ying|ication))\b/i.test(entry.description || '')) period.identified_relisting_fees_isk -= amount;
-    }
-    if (entry.ref_type === 'transaction_tax') period.sales_taxes_isk -= amount;
-    if (entry.ref_type === 'market_provider_tax') period.provider_fees_isk -= amount;
-    if (entry.ref_type === 'market_escrow') period.net_escrow_movements_isk += amount;
-  }
-
-  return { linked, period };
-}
-
-export function reconcile(transactions, journal, since, personalRecords) {
-  const primary = transactions.filter((trade) => trade.is_personal !== false);
-  const { linked, period } = walletFees(primary, journal, since);
-  let trades = primary.map((trade) => ({ trade, feeLookup: linked, report: true }));
-  if (personalRecords) {
-    const primaryIds = new Set(primary.map((trade) => String(trade.transaction_id)));
-    const personal = personalRecords.transactions.filter((trade) => trade.is_personal !== false && !primaryIds.has(String(trade.transaction_id)));
-    const { linked: personalFees } = walletFees(personal, personalRecords.journal, since);
-    trades = trades.concat(personal.map((trade) => ({ trade, feeLookup: personalFees, report: false })));
-  }
-  const byType = new Map();
-  const sales = new Map();
-  for (const { trade, feeLookup, report } of trades.sort((a, b) => oldestFirst(a.trade, b.trade))) {
-    const { type_id, quantity, unit_price, is_buy } = trade;
-    if (!Number.isSafeInteger(quantity) || quantity <= 0 || !Number.isFinite(unit_price)) continue;
-    if (!byType.has(type_id)) byType.set(type_id, { lots: [], head: 0 });
-    const pool = byType.get(type_id);
-    // CCP journal contexts can reference either the transaction or its market journal row.
-    const fee = (feeLookup.get(String(trade.transaction_id)) || 0)
-      + (String(trade.transaction_id) === String(trade.journal_ref_id) ? 0 : (feeLookup.get(String(trade.journal_ref_id)) || 0));
-    if (is_buy) {
-      pool.lots.push({ quantity, cost: (cents(unit_price) * quantity + fee) / quantity });
-      continue;
-    }
-    let remaining = quantity;
-    let basis = 0;
-    while (remaining && pool.head < pool.lots.length) {
-      const lot = pool.lots[pool.head];
-      const units = Math.min(remaining, lot.quantity);
-      basis += units * lot.cost;
-      lot.quantity -= units;
-      remaining -= units;
-      if (!lot.quantity) pool.head += 1;
-    }
-    if (!report || trade.date < since) continue;
-    const matched = quantity - remaining;
-    const rollup = sales.get(type_id) || { type_id, sold_units: 0, matched_units: 0, unmatched_units: 0, sales_proceeds_isk: 0, matched_acquisition_cost_isk: 0, matched_sales_fees_isk: 0, realized_profit_on_matched_units_isk: 0 };
-    const matchedFees = fee * matched / quantity;
-    rollup.sold_units += quantity;
-    rollup.matched_units += matched;
-    rollup.unmatched_units += remaining;
-    rollup.sales_proceeds_isk += cents(unit_price) * quantity / 100;
-    rollup.matched_acquisition_cost_isk += basis / 100;
-    rollup.matched_sales_fees_isk += matchedFees / 100;
-    rollup.realized_profit_on_matched_units_isk += (cents(unit_price) * matched - basis - matchedFees) / 100;
-    sales.set(type_id, rollup);
-  }
-  const amounts = (row) => Object.fromEntries(Object.entries(row).map(([field, value]) => [field, field.endsWith('_isk') ? cents(value) / 100 : value]));
-  return { products: [...sales.values()].map(amounts), lots: new Map([...byType].map(([id, pool]) => [id, pool.lots.slice(pool.head)])), fees: amounts(period) };
-}
-
-export function inventoryBasis(lots, quantity) {
-  let units = 0;
-  let basis = 0;
-  for (const lot of lots || []) {
-    const matched = Math.min(lot.quantity, quantity - units);
-    units += matched;
-    basis += lot.cost * matched;
-    if (units === quantity) break;
-  }
-  return { fifo_matched_quantity: units, unknown_basis_quantity: quantity - units, fifo_cost_isk: units ? Math.round(basis) / 100 : null };
 }
 
 export function walletLabel(account) {
@@ -200,7 +111,7 @@ export class Wallet {
         break;
       }
       const entries = result.data.map((trade) => [String(trade.transaction_id), trade]);
-      const overlap = await this.store.exclusive(() => {
+      const overlap = this.store.transaction(() => {
         this.sso.session(options.requiredScope, character.id);
         const alreadyRetained = entries.some(([id]) => this.store.hasHistory(owner, 'transaction', id));
         this.store.retain(owner, 'transaction', entries);
@@ -223,7 +134,7 @@ export class Wallet {
   async syncJournal(character) {
     const options = this.options(character, time.hour);
     const result = await this.esi.array(this.activityPath(character, 'journal'), {}, { ...options, paginated: true, idField: 'id', maxPages: 40 });
-    await this.store.exclusive(() => {
+    this.store.transaction(() => {
       this.sso.session(options.requiredScope, character.id);
       this.store.retain(this.owner(character), 'journal', result.data.map((entry) => [String(entry.id), { ...entry, id: String(entry.id) }]));
     });
@@ -236,7 +147,8 @@ export class Wallet {
     const character = await this.account(input);
     const transaction = kind === 'transaction';
     const sync = transaction ? await this.syncTransactions(character, from_id, input.backfill_pages) : { freshness: await this.syncJournal(character) };
-    const all = this.store.history(this.owner(character), kind).sort(oldestFirst).reverse();
+    const all = this.store.history(this.owner(character), kind)
+      .filter((row) => !transaction || row.is_personal !== false).sort(oldestFirst).reverse();
     const matches = all.filter((row) => (!from || row.date >= from) && (type_id === undefined || row.type_id === type_id)
       && (!ref_type || row.ref_type === ref_type) && (!side || row.is_buy === (side === 'buy'))
       && (!from_id || BigInt(row.transaction_id) < BigInt(from_id)));
@@ -251,6 +163,7 @@ export class Wallet {
   }
 
   records(character) {
+    this.sso.session(character.corporation_id ? corporationWalletScope : walletScope, character.id);
     const owner = this.owner(character);
     return { transactions: this.store.history(owner, 'transaction'), journal: this.store.history(owner, 'journal') };
   }

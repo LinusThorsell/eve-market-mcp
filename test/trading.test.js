@@ -3,10 +3,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Character } from '../src/character.js';
+import { Character, sellToBids } from '../src/character.js';
 import { characterScopes, corporationAssetsScope, corporationWalletScope, time, UserError, walletScope } from '../src/config.js';
 import { Market } from '../src/market.js';
-import { orderChanges } from '../src/portfolio.js';
+import { orderChanges, Portfolio, walletReconciliation } from '../src/portfolio.js';
+import { reserveListingBasis, summarizeSales } from '../src/ledger.js';
 import { Sso } from '../src/sso.js';
 import { State } from '../src/state.js';
 import { profitability, marketTick } from '../src/trade-math.js';
@@ -68,6 +69,118 @@ test('shared FIFO consumes personal sales and matches fees only within the fundi
   assert.equal(result.products[0].realized_profit_on_matched_units_isk, 32);
   assert.equal(result.fees.broker_fees_isk, 4);
   assert.deepEqual(inventoryBasis(result.lots.get(34), 3), { fifo_matched_quantity: 2, unknown_basis_quantity: 1, fifo_cost_isk: 32 });
+});
+
+test('allocates acquisition fees and an inferred listing fee and sales tax without double counting', () => {
+  const characterId = '2124931369';
+  const saleTime = '2026-12-21T10:57:25Z';
+  const listingTime = '2026-12-21T09:10:00Z';
+  const key = { type_id: 14082, location_id: '60003760' };
+  const buy = { ...key, transaction_id: '10', journal_ref_id: '99', date: at(20), is_buy: true, quantity: 2, unit_price: 528700 };
+  const sale = { ...key, transaction_id: '6940396450', journal_ref_id: '26409588660', date: saleTime, is_buy: false, quantity: 1, unit_price: 876000 };
+  const acquisition = { id: '98', date: at(20), context_id: '10', context_id_type: 'market_transaction_id', ref_type: 'brokers_fee', amount: -22205.40 };
+  const tax = { id: '26409588659', date: saleTime, ref_type: 'transaction_tax', amount: -44019 };
+  const fee = { id: '26409373296', date: listingTime, ref_type: 'brokers_fee', amount: -18396, first_party_id: Number(characterId) };
+  const order = { ...key, order_id: '50', issued: listingTime, duration: 30, price: 876000, volume_total: 1, volume_remain: 0 };
+  const reconciled = reconcile([buy, sale, sale], [acquisition, fee, tax, tax], '2026-12-21T00:00:00Z', null, { orders: [order], characterId });
+  const report = summarizeSales(reconciled.sales);
+  assert.equal(report.gross_realized_profit_isk, 347300);
+  assert.equal(report.allocated_acquisition_fees_isk, 11102.7);
+  assert.equal(report.allocated_sale_fees_isk, 18396);
+  assert.equal(report.sales_taxes_isk, 44019);
+  assert.equal(report.net_realized_profit_isk, 273782.3);
+  assert.equal(report.cost_basis_confidence, 'estimated');
+  const active = [{ ...order, order_id: '51', volume_remain: 1 }];
+  const reservations = reserveListingBasis(reconciled.lots, active);
+  assert.equal(reservations.byOrder.get('51').fifo_cost_isk, 539802.7);
+  assert.equal(inventoryBasis(reservations.rest.get(14082), 1).unknown_basis_quantity, 1);
+  const withoutEvidence = reconcile([buy, sale], [acquisition, fee], '2026-12-21T00:00:00Z');
+  assert.equal(withoutEvidence.products[0].net_realized_profit_isk, null);
+  assert.equal(withoutEvidence.products[0].sales_taxes_isk, null);
+  assert.equal(withoutEvidence.fees.unallocated_fees_isk, 18396);
+});
+
+test('wallet and journal timing differences stay pending with a signed discrepancy', () => {
+  const balance = { available_isk: 17106785.25, freshness: { fetched_at: at(4) } };
+  const recorded = { transactions: [{ date: at(2) }, { date: at(3) }], journal: [{ id: '1', date: at(2), balance: 17322556.05 }] };
+  const response = walletReconciliation(balance, recorded, { freshness: { fetched_at: at(3) }, next_from_id: '1' }, { fetched_at: at(2) });
+  assert.equal(response.difference_isk, -215770.8);
+  assert.equal(response.status, 'pending_reconciliation');
+  assert.equal(response.possible_reason, 'different_source_freshness');
+  assert.equal(response.latest_transaction_at, at(3));
+  assert.equal(response.missing_records_confirmed, false);
+});
+
+test('spreads order fees over partial fills and keeps unfilled cancellation costs separate', () => {
+  const item = { type_id: 34, location_id: '60003760' };
+  const opening = { ...item, date: at(1), transaction_id: '1', is_buy: true, quantity: 10, unit_price: 10 };
+  const first = { ...item, date: at(3), transaction_id: '2', order_id: '50', is_buy: false, quantity: 2, unit_price: 50 };
+  const last = { ...item, date: at(5), transaction_id: '3', order_id: '50', is_buy: false, quantity: 3, unit_price: 52 };
+  const order = { ...item, order_id: '50', issued: at(2), is_buy_order: false, price: 50, volume_total: 10, volume_remain: 10 };
+  const fee = { date: at(2), id: '90', ref_type: 'brokers_fee', context_id_type: 'market_order_id', context_id: '50', amount: -100 };
+  const journal = [fee, { ...fee, id: '91', date: at(4), amount: -80, description: 'Order relisting' }];
+  const orders = [order, { ...order, issued: at(4), price: 52, volume_remain: 8 },
+    { ...order, issued: at(4), price: 52, volume_remain: 5, state: 'cancelled' }];
+  const result = reconcile([opening, first, last], journal, at(1), null, { orders });
+  assert.equal(result.sales[0].allocated_sale_fees_isk, 20);
+  assert.equal(result.sales[0].allocated_relisting_fees_isk, 0);
+  assert.equal(result.sales[1].allocated_sale_fees_isk, 30);
+  assert.equal(result.sales[1].allocated_relisting_fees_isk, 30);
+  assert.equal(result.fees.identified_relisting_fees_isk, 80);
+  assert.equal(result.fees.unrecovered_terminal_order_fees_isk, 100);
+  assert.equal(result.products[0].net_realized_profit_isk, null);
+});
+
+test('one bulk review shares quotes and fees across eleven orders and survives one market failure', async () => {
+  const account = { id: '123', name: 'Trader', clientId: 'test-app', corporation_id: 98851255, wallet_division: 5 };
+  const base = { type_id: 34, location_id: '60003760', region_id: 10000002, is_buy_order: false,
+    price: 10, issued: at(1), volume_total: 20, volume_remain: 20 };
+  const active = Array.from({ length: 11 }, (_, i) => ({ ...base, order_id: String(100 + i),
+    ...(i === 0 ? { price: 8 } : i === 10 ? { type_id: 35 } : {}) }));
+  const universe = { itemNames: async () => ({ names: new Map([[34, 'Tritanium']]), error: null }) };
+  const market = new Market(null, null, universe, null);
+  const requests = [];
+  market.characterOrders = async (character) => {
+    requests.push(character.corporation_id ? 'corporation_orders' : 'personal_orders');
+    return { data: character.corporation_id ? active : [], freshness: { fetched_at: at(4) } };
+  };
+  market.regionBook = async (type) => {
+    requests.push(`book:${type}`);
+    if (type !== 34) throw new UserError('Missing book.', { code: 'ESI_NOT_FOUND' });
+    return { data: [...active.filter((row) => row.type_id === 34), { ...base, order_id: '200', price: 9 }], freshness: { fetched_at: at(4) } };
+  };
+  market.history = async ({ type_id }) => {
+    requests.push(`history:${type_id}`);
+    return { average_daily_regional_volume: 10, freshness: { fetched_at: at(4) } };
+  };
+  const wallet = { usesCorporation: () => true, account: async () => account, store: { history: () => [] },
+    records: () => ({ transactions: [], journal: [] }), personalRecords: () => null };
+  const character = { fees: async () => {
+    requests.push('fees');
+    return { sales_tax_percent: 5, broker_percent: 2, relist_discount_percent: 50 };
+  } };
+  const result = await new Portfolio(wallet, market, character, universe).reviewOrders({
+    include_market_history: true, include_profitability: true, limit: 50,
+  });
+  assert.equal(result.examined, 11);
+  assert.equal(result.reviews.length, 11);
+  assert.equal(result.partial, true);
+  assert.ok(result.reviews[0].recommended_reprice_isk > 8);
+  assert.equal(result.reviews.find((row) => row.order.order_id === '100').recommended_reprice_isk, null);
+  assert.equal(result.reviews.find((row) => row.order.order_id === '110').error_code, 'ESI_NOT_FOUND');
+  assert.deepEqual(requests, ['corporation_orders', 'personal_orders', 'book:34', 'fees', 'history:34', 'book:35']);
+});
+
+test('liquidation skips a bid below minimum volume, uses eligible depth, and reports what remains', () => {
+  const result = sellToBids([
+    { order_id: '10', price: 18, volume_remain: 100, min_volume: 40 },
+    { order_id: '11', price: 16, volume_remain: 6, min_volume: 8 },
+    { order_id: '12', price: 15, volume_remain: 5, min_volume: 1 },
+  ], 20, 5);
+  assert.equal(result.quantity_covered, 11);
+  assert.equal(result.quantity_uncovered, 9);
+  assert.equal(result.net_isk, 162.45);
+  assert.deepEqual(result.fills_at_best_bids.map(({ order_id }) => order_id), ['11', '12']);
 });
 
 test('keeps personal inventory available if the corporation delivery scope is missing', async () => {

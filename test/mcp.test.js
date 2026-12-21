@@ -75,40 +75,50 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     tool('eve_character_assets', { wallet_division: 2, type_id: 34, location_id: '60003760', rank_by_reference_value: true }),
     tool('eve_value_inventory_item', { type_id: 34, region_id: 10000002, location_id: '60003760', wallet_division: 2 }),
     tool('eve_trading_portfolio', { wallet_division: 2, include_personal_cost_basis: false }),
+    tool('eve_market_scan_status', {}),
+    tool('eve_health', {}),
+    tool('eve_review_orders', { wallet_division: 2, include_profitability: true, limit: 2 }),
+    tool('eve_trading_positions', { wallet_division: 2, include_market_history: false }),
+    tool('eve_trading_performance', { wallet_division: 2, period: '7d' }),
+    tool('eve_route', { origin_id: 30000142, destination_id: 30002187, preference: 'Safer' }),
+    tool('eve_route', { origin_id: 30000142, destination_id: 30002187, preference: 'LessSecure' }),
+    tool('eve_route', { origin_id: 30000142, destination_id: 30000142 }),
+    tool('eve_route', { origin_id: 30000142, destination_id: 30000001 }),
   ];
-  const input = join(directory, 'rpc.in');
-  const output = join(directory, 'rpc.out');
-  const messages = requests.map((request, id) => JSON.stringify({
-    jsonrpc: '2.0', id: request.method.startsWith('notifications/') ? undefined : id,
-    ...request,
-  }));
-  writeFileSync(input, `${messages.join('\n')}\n`);
-  const stdin = openSync(input, 'r');
-  const stdout = openSync(output, 'w');
-  try {
-    const child = spawnSync(process.execPath, [
-      '--import', fileURLToPath(new URL('./mock-upstream.js', import.meta.url)),
-      fileURLToPath(new URL('../src/index.js', import.meta.url)),
-    ], {
-      env: { ...process.env, EVE_ESI_CONTACT: 'test@example.org', EVE_STATE_DIR: directory, EVE_CLIENT_ID: clientId,
-        EVE_CORPORATION_WALLET_DIVISION: '', EVE_MCP_REVISION: 'test-revision' },
-      stdio: [stdin, stdout, 'inherit'], timeout: 30_000,
-    });
-    assert.ifError(child.error);
-    assert.equal(child.status, 0);
-  } finally {
-    closeSync(stdin);
-    closeSync(stdout);
+  function run(calls) {
+    const input = join(directory, 'rpc.in');
+    const output = join(directory, 'rpc.out');
+    const messages = calls.map((request, id) => JSON.stringify({
+      jsonrpc: '2.0', id: request.method.startsWith('notifications/') ? undefined : id, ...request,
+    }));
+    writeFileSync(input, `${messages.join('\n')}\n`);
+    const stdin = openSync(input, 'r');
+    const stdout = openSync(output, 'w');
+    try {
+      const child = spawnSync(process.execPath, [
+        '--import', fileURLToPath(new URL('./mock-upstream.js', import.meta.url)),
+        fileURLToPath(new URL('../src/index.js', import.meta.url)),
+      ], {
+        env: { ...process.env, EVE_ESI_CONTACT: 'test@example.org', EVE_STATE_DIR: directory, EVE_CLIENT_ID: clientId,
+          EVE_CORPORATION_WALLET_DIVISION: '', EVE_MCP_REVISION: 'test-revision' },
+        stdio: [stdin, stdout, 'inherit'], timeout: 30_000,
+      });
+      assert.ifError(child.error);
+      assert.equal(child.status, 0);
+    } finally {
+      closeSync(stdin);
+      closeSync(stdout);
+    }
+    return new Map(readFileSync(output, 'utf8').trim().split('\n').map((line) => {
+      const reply = JSON.parse(line);
+      return [reply.id, reply];
+    }));
   }
-  const lines = readFileSync(output, 'utf8').trim().split('\n');
-  const replies = new Map(lines.map((line) => {
-    const reply = JSON.parse(line);
-    return [reply.id, reply];
-  }));
+  const replies = run(requests);
   assert.equal(replies.get(0)?.result?.serverInfo?.name, 'eve-market-mcp');
   assert.equal(replies.get(0)?.result?.serverInfo?.version, version);
   const { tools } = replies.get(2).result;
-  assert.equal(tools.length, 21);
+  assert.equal(tools.length, 26);
   assert.ok(tools.every(({ annotations }) => annotations.readOnlyHint));
   assert.match(tools.find(({ name }) => name === 'eve_market_book').description, /up to 8 item types/);
   const characterTool = tools.find(({ name }) => name === 'eve_list_characters');
@@ -172,8 +182,8 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   const portfolio = resultAt(16);
   assert.equal(portfolio.realized.realized_profit_on_matched_units_isk, 36);
   assert.equal(portfolio.realized.fees_and_escrow_in_period.identified_relisting_fees_isk, 100);
-  assert.equal(portfolio.inventory.positions[0].fifo_cost_isk, 300);
-  assert.equal(portfolio.inventory.positions[0].unrealized_on_matched_units_isk, 170);
+  assert.equal(portfolio.active_orders[0].acquisition.fifo_cost_isk, 300);
+  assert.equal(portfolio.inventory.positions[0].fifo_cost_isk, null);
   assert.equal(portfolio.order_changes.terminal_state_counts.cancelled, 1);
   assert.equal(resultAt(17).net_profit_isk, 8600);
   const defaultListing = resultAt(18);
@@ -191,9 +201,11 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(resultAt(21).market_group_name, 'Minerals');
   assert.equal(resultAt(21).dogma_attributes[0].attribute_id, 4);
   assert.equal(resultAt(22).jumps, 1);
+  assert.deepEqual(resultAt(22).system_details.map(({ name }) => name), ['Jita', 'Amarr']);
   assert.equal(resultAt(23).kills.pod_kills, 2);
   assert.equal(resultAt(24).queues[0].queue[0].skill_id, 3443);
-  const scan = resultAt(25);
+  const firstScan = resultAt(25);
+  const scan = firstScan.items ? firstScan : run([requests[0], requests[1], requests[25]]).get(2).result.structuredContent;
   assert.equal(scan.items[0].type_id, 35);
   assert.equal(scan.items[0].suggested_quantity, 500);
   assert.equal(scan.venue.region_id, 10000002);
@@ -209,8 +221,8 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(corporate.wallet.corporation_id, 90000001);
   assert.equal(corporate.realized.realized_profit_on_matched_units_isk, 36);
   assert.equal(corporate.realized.gross_market_sales_isk, 100);
-  assert.equal(corporate.inventory.positions[0].fifo_cost_isk, 340);
-  assert.equal(corporate.inventory.positions[0].unknown_basis_quantity, 0);
+  assert.equal(corporate.active_orders[0].acquisition.fifo_cost_isk, 440);
+  assert.equal(corporate.inventory.positions[0].unknown_basis_quantity, 130);
   assert.equal(corporate.inventory.positions[0].corporation_deliveries_quantity, 30);
   assert.equal(corporate.inventory.positions[0].quantity, 130);
   assert.equal(corporate.inventory.packaged_deliveries_reference_value_isk, 141);
@@ -242,7 +254,18 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(corporateSale.requested_quantity, 130);
   const isolated = resultAt(38);
   assert.equal(isolated.realized.realized_profit_on_matched_units_isk, 56);
-  assert.equal(isolated.inventory.positions[0].unknown_basis_quantity, 50);
+  assert.equal(isolated.inventory.positions[0].unknown_basis_quantity, 130);
+  assert.equal(corporate.wallet_reconciliation.status, 'pending_reconciliation');
+  assert.equal(corporate.wallet_reconciliation.difference_isk, -100000);
+  assert.equal(resultAt(39).region_id, 10000002);
+  assert.equal(resultAt(40).database_status, 'reachable');
+  assert.equal(resultAt(41).reviews[0].order.order_id, '87656');
+  assert.equal(resultAt(42).positions[0].awaiting_collection, 30);
+  assert.equal(resultAt(43).total.gross_realized_profit_isk, 40);
+  assert.equal(resultAt(44).preference, 'Safer');
+  assert.equal(resultAt(45).preference, 'LessSecure');
+  assert.equal(resultAt(46).jumps, 0);
+  assert.equal(replies.get(47).result.structuredContent.error_code, 'ROUTE_UNREACHABLE');
 
   const reopened = new State(directory);
   try {

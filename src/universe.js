@@ -116,13 +116,44 @@ export class Universe {
   }
 
   async route(origin, destination, preference = 'Shorter') {
-    if (origin === destination) return { systems: [origin], jumps: 0, freshness: null };
-    const entry = await this.esi.read(`/route/${origin}/${destination}`, {}, {
-      post: { preference, security_penalty: 50 }, fallback: time.day,
-    });
-    const systems = entry.body;
-    if (!Array.isArray(systems) || systems[0] !== origin || systems.at(-1) !== destination) throw new UserError('ESI did not return the expected route.');
-    return { systems, jumps: systems.length - 1, freshness: this.esi.snapshot(entry, null).freshness };
+    if (origin === destination) return { systems: [origin], jumps: 0, source: 'same_system', freshness: null };
+    let entry;
+    try {
+      entry = await this.esi.read(`/route/${origin}/${destination}`, {}, {
+        post: { preference, security_penalty: 50 }, fallback: time.day,
+      });
+    } catch (error) {
+      if (error.code !== 'ESI_NOT_FOUND' && error.context?.http_status !== 404 &&
+          !(error instanceof UserError && error.message.startsWith('ESI found no resource'))) throw error;
+      throw new UserError('ESI could not find a route between these systems.', { code: 'ROUTE_UNREACHABLE', context: { origin_id: origin, destination_id: destination } });
+    }
+    const systems = entry.body?.route;
+    if (Array.isArray(systems) && !systems.length) throw new UserError('ESI returned an empty route between these systems.',
+      { code: 'ROUTE_UNREACHABLE', context: { origin_id: origin, destination_id: destination } });
+    if (!Array.isArray(systems) || systems[0] !== origin || systems.at(-1) !== destination || !systems.every(Number.isSafeInteger)) {
+      throw new UserError('ESI did not return the expected route.', { code: 'ESI_PARSE_ERROR', context: { origin_id: origin, destination_id: destination } });
+    }
+    return { systems, jumps: systems.length - 1, source: 'ESI', freshness: this.esi.snapshot(entry, null).freshness };
+  }
+
+  async routeDetails(origin, destination, preference) {
+    const route = await this.route(origin, destination, preference);
+    const details = [];
+    for (let offset = 0; offset < route.systems.length; offset += 8) {
+      const batch = await Promise.all(route.systems.slice(offset, offset + 8).map(async (system_id) => {
+        try {
+          const entry = await this.staticData.read('mapSolarSystems', system_id, { allowMissing: true });
+          return { system_id, name: entry?.body.name?.en ?? null, security_status: entry?.body.securityStatus ?? null };
+        } catch (error) {
+          if (!(error instanceof UserError)) throw error;
+          return { system_id, name: null, security_status: null };
+        }
+      }));
+      details.push(...batch);
+      if (batch.every((row) => row.name === null)) break;
+    }
+    return { ...route, system_details: route.systems.map((system_id, index) => details[index] ?? { system_id, name: null, security_status: null }),
+      system_detail_source: 'CCP Static Data', preference };
   }
 
   async activity(systemId) {

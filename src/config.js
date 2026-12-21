@@ -4,7 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const name = 'eve-market-mcp';
-export const version = '0.4.0';
+export const version = '0.5.0';
 export const scope = 'esi-markets.read_character_orders.v1';
 export const skillsScope = 'esi-skills.read_skills.v1';
 export const assetsScope = 'esi-assets.read_assets.v1';
@@ -21,7 +21,15 @@ export const corporationScopes = [corporationWalletScope, corporationOrdersScope
 export const compatibilityDate = '2026-12-20';
 export const time = { second: 1_000, minute: 60_000, hour: 3_600_000, day: 86_400_000 };
 
-export class UserError extends Error {}
+export class UserError extends Error {
+  constructor(message, { code = 'INVALID_ARGUMENT', retryAt, retryable = Boolean(retryAt), context } = {}) {
+    super(message);
+    this.code = code;
+    this.retryAt = retryAt;
+    this.retryable = retryable;
+    this.context = context;
+  }
+}
 
 export function config() {
   const envFile = fileURLToPath(new URL('../.env', import.meta.url));

@@ -1,5 +1,6 @@
-import { assetsScope, compatibilityDate, corporationAssetsScope, corporationRolesScope, queueScope, skillsScope, standingsScope, time, UserError, version } from './config.js';
-import { inventoryBasis, reconcile, walletLabel } from './wallet.js';
+import { assetsScope, compatibilityDate, corporationAssetsScope, corporationRolesScope, queueScope, skillsScope, standingsScope, time, UserError, version, walletScope } from './config.js';
+import { inventoryBasis, orderHistoryOwner, reconcile, walletLabel } from './wallet.js';
+import { reserveListingBasis } from './ledger.js';
 
 const tradeSkills = new Map([
   [16622, 'Accounting'],
@@ -85,7 +86,7 @@ function estimateProceeds(gross, taxPercent, brokerPercent) {
   };
 }
 
-function sellToBids(bids, quantity, tax) {
+export function sellToBids(bids, quantity, tax) {
   let remaining = quantity;
   let gross = 0;
   const fills = [];
@@ -94,7 +95,7 @@ function sellToBids(bids, quantity, tax) {
     if (units <= 0 || units < Math.min(bid.min_volume ?? 1, bid.volume_remain)) continue;
     remaining -= units;
     gross += bid.price * units;
-    fills.push({ quantity: units, unit_price_isk: bid.price });
+    fills.push({ order_id: bid.order_id, quantity: units, unit_price_isk: bid.price });
     if (remaining === 0) break;
   }
   return {
@@ -245,6 +246,15 @@ export class Character {
     return { queues };
   }
 
+  retainedInventoryBasis(character) {
+    const records = character.corporation_id || character.scopes?.includes(walletScope) ? this.wallet.records(character) : null;
+    const personal = this.wallet.personalRecords(character);
+    if (!records?.transactions.length && !personal?.transactions.length) return { lots: null, personal };
+    const active = this.wallet.store.history(orderHistoryOwner(character), 'active_orders').sort((a, b) => b.at.localeCompare(a.at))[0];
+    const fifo = reconcile(records.transactions, records.journal, new Date().toISOString(), personal);
+    return { lots: reserveListingBasis(fifo.lots, active?.orders ?? []).rest, personal };
+  }
+
   async assets({ type_id, location_id, character_id, wallet, wallet_division, rank_by_reference_value = false, limit = 25, offset = 0 }) {
     const walletInput = { character_id, wallet, wallet_division };
     const character = this.wallet.usesCorporation(walletInput) ? await this.wallet.account(walletInput) : this.sso.session(assetsScope, character_id);
@@ -252,10 +262,7 @@ export class Character {
     const { id, name } = character;
     const { data, freshness, corporation_deliveries } = await this.fetchTradingAssets(character);
     const groups = groupAssets(data, type_id, location_id);
-    const records = this.wallet?.records(character);
-    const personalRecords = this.wallet.personalRecords(character);
-    const basis = records?.transactions.length || personalRecords?.transactions.length
-      ? reconcile(records.transactions, records.journal, new Date().toISOString(), personalRecords).lots : null;
+    const { lots: basis, personal: personalRecords } = this.retainedInventoryBasis(character);
     let priceFreshness = null;
     if ((rank_by_reference_value || basis?.size) && groups.length) {
       const prices = await this.esi.array('/markets/prices/', {}, { fallback: time.day });
@@ -305,13 +312,15 @@ export class Character {
     this.sso.session(assetsScope, id);
     this.sso.session(skillsScope, id);
     const assets = await this.fetchTradingAssets(account);
-    const stacks = groupAssets(assets.data, type_id, location_id);
+    const allStacks = groupAssets(assets.data, type_id);
+    const stacks = allStacks.filter((group) => group.location_id === location_id);
     const hangar = stacks.reduce((sum, group) => sum + group.packaged_in_hangar, 0);
     const deliveries = stacks.reduce((sum, group) => sum + (group.packaged_in_corporation_deliveries ?? 0), 0);
     const available = hangar + deliveries;
     const units = quantity ?? available;
     if (!available || units > available) {
-      throw new UserError(`Your inventory snapshot shows ${available} packaged units of this type at this location.`);
+      throw new UserError(`Your inventory snapshot shows ${available} packaged units of this type at this location.`,
+        { code: 'INSUFFICIENT_INVENTORY', context: { type_id, location_id, available_quantity: available, requested_quantity: units } });
     }
 
     const details = await this.universe.itemType(type_id);
@@ -331,6 +340,11 @@ export class Character {
       broker_fee_basis: broker === null ? 'Unknown venue rate' : fees.broker_basis,
       ...estimateProceeds(bestAsk * units, fees.sales_tax_percent, broker),
     } : null;
+    const take = sellToBids(bids, units, fees.sales_tax_percent);
+    const { lots } = this.retainedInventoryBasis(account);
+    const locations = new Set(allStacks.filter(packagedTradingStock).map((group) => group.location_id));
+    const acquisition = locations.size === 1 && lots ? inventoryBasis(lots.get(type_id), units) : null;
+    const covered = acquisition && take.quantity_covered ? inventoryBasis(lots.get(type_id), take.quantity_covered) : null;
     return {
       character: { id, name }, item_name: details.name, type_id, region_id, location_id,
       wallet: walletLabel(account), holding_scope: assets.corporation_deliveries?.status === 'available'
@@ -339,8 +353,12 @@ export class Character {
       corporation_deliveries: assets.corporation_deliveries,
       assets_freshness: assets.freshness, skills_freshness: fees.freshness, market_freshness: freshness,
       own_orders_freshness: own?.freshness ?? null, sales_tax_percent: fees.sales_tax_percent,
-      sell_to_visible_bids: sellToBids(bids, units, fees.sales_tax_percent),
-      list_at_best_visible_ask: list,
+      acquisition, cost_basis_confidence: acquisition?.fifo_matched_quantity === units ? 'estimated'
+        : acquisition?.fifo_matched_quantity ? 'partial' : 'unknown',
+      sell_to_visible_bids: { ...take, acquisition: covered, estimated_profit_isk: covered?.fifo_matched_quantity === take.quantity_covered
+        && covered.fifo_cost_isk !== null ? isk(take.net_isk - covered.fifo_cost_isk) : null },
+      list_at_best_visible_ask: list ? { ...list, estimated_profit_isk: acquisition?.fifo_matched_quantity === units
+        && acquisition.fifo_cost_isk !== null && list.net_isk !== null ? isk(list.net_isk - acquisition.fifo_cost_isk) : null } : null,
       unresolved_ranged_buy_orders: filtered.unresolved,
       coverage: 'Visible public orders covering the location. Estimates exclude your visible orders and private structure books. Listing proceeds assume every unit sells at the quoted price before any repricing or hauling costs.',
     };

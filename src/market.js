@@ -1,7 +1,7 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { corporationOrdersScope, scope, time, UserError } from './config.js';
 import { historyStats, marketTick, relistFee } from './trade-math.js';
 import { orderHistoryOwner, walletLabel } from './wallet.js';
+import { RegionalSnapshots } from './regional-snapshots.js';
 
 const forge = 10000002;
 const regionalOrders = (regionId) => `/markets/${regionId}/orders/`;
@@ -27,40 +27,22 @@ export class Market {
     this.sso = sso;
     this.universe = universe;
     this.store = store;
-    this.bulkJobs = new Map();
-    this.bulkSnapshots = new Map();
+    this.regional = store ? new RegionalSnapshots(store, (region, onProgress) =>
+      esi.array(regionalOrders(region), { order_type: 'all' }, {
+        fallback: 5 * time.minute, paginated: true, maxPages: 650, background: true, onProgress,
+      })) : null;
   }
 
   bulkCached(regionId) {
-    const snapshot = this.bulkSnapshots.get(regionId);
-    return Date.parse(snapshot?.freshness.expires_at) > Date.now() ? snapshot : null;
+    return this.regional?.cached(regionId) ?? null;
   }
 
-  async bulkRegion(regionId) {
-    const cached = this.bulkCached(regionId);
-    if (cached) return cached;
-    let task = this.bulkJobs.get(regionId);
-    if (!task) {
-      if (this.bulkJobs.size) throw new UserError('A regional book is already being loaded. Check that scan before starting a different region.');
-      const recentFailure = this.store.get(`market-scan:error:${regionId}`);
-      if (recentFailure?.until > Date.now()) throw new UserError(recentFailure.message);
-      task = this.esi.array(regionalOrders(regionId), { order_type: 'all' }, {
-        fallback: 5 * time.minute, paginated: true, maxPages: 650,
-      }).then((snapshot) => {
-        this.bulkSnapshots.clear();
-        this.bulkSnapshots.set(regionId, snapshot);
-        return { snapshot };
-      }).catch((error) => {
-        const message = error instanceof UserError ? error.message : 'The regional market snapshot could not be loaded.';
-        const until = Date.now() + time.minute;
-        this.store.set(`market-scan:error:${regionId}`, { message, until }, until);
-        return { message };
-      }).finally(() => this.bulkJobs.delete(regionId));
-      this.bulkJobs.set(regionId, task);
-    }
-    const outcome = await Promise.race([task, sleep(5_000, null, { ref: false })]);
-    if (outcome?.message) throw new UserError(outcome.message);
-    return outcome?.snapshot ?? null;
+  bulkRegion(regionId) {
+    return this.regional.read(regionId);
+  }
+
+  scanStatus(regionId = forge) {
+    return this.regional.status(regionId);
   }
 
   regionBook(typeId, regionId) {
@@ -184,7 +166,7 @@ export class Market {
       paginated: historical || corporate, maxPages: corporate ? 40 : undefined,
     });
     if (corporate) result.data = result.data.filter((row) => String(row.issued_by) === character.id && row.wallet_division === character.wallet_division);
-    if (this.store) await this.store.exclusive(() => {
+    if (this.store) this.store.transaction(() => {
       const saved = this.sso.session(requiredScope, character.id);
       const owner = orderHistoryOwner({ ...character, clientId: saved.clientId });
       const kind = historical ? 'terminal_orders' : 'active_orders';
@@ -227,14 +209,16 @@ export class Market {
     };
   }
 
-  async review(orderId, character, getFees) {
-    const own = await this.characterOrders(character, false);
+  async review(orderId, character, getFees, batch = {}) {
+    const own = batch.own ?? await this.characterOrders(character, false);
     const order = own.data.find((row) => row.order_id === orderId && (character.corporation_id || row.is_corporation !== true));
     if (!order) throw new UserError('This ID does not appear in your active orders. Use eve_character_orders to find an active order.');
-    const book = await this.regionBook(order.type_id, order.region_id);
-    const ids = await this.ownOrderIds(character, own.data);
+    const key = `${order.region_id}:${order.type_id}`;
+    if (batch.books && !batch.books.has(key)) batch.books.set(key, Promise.resolve().then(() => this.regionBook(order.type_id, order.region_id)));
+    const book = await (batch.books?.get(key) ?? this.regionBook(order.type_id, order.region_id));
+    const ids = batch.ids ?? await this.ownOrderIds(character, own.data);
     const atLocation = book.data.filter((candidate) => candidate.location_id === order.location_id);
-    const eligible = order.is_buy_order ? await this.eligibleOrders(book.data, order.location_id, order.region_id) : { orders: atLocation, unresolved: 0 };
+    const eligible = await this.eligibleOrders(book.data, order.location_id, order.region_id, batch.routes);
     const visible = atLocation.find(({ order_id }) => order_id === orderId);
     const quoteMatches = visible?.price === order.price && visible.is_buy_order === Boolean(order.is_buy_order);
     const sameSide = eligible.orders.filter((candidate) => !ids.has(candidate.order_id)
@@ -243,6 +227,7 @@ export class Market {
     const competitors = order.is_buy_order ? bids : asks;
     const best = competitors[0] ?? null;
     const better = competitors.filter((candidate) => order.is_buy_order ? candidate.price > order.price : candidate.price < order.price);
+    const atPrice = competitors.filter((candidate) => candidate.price === order.price);
     let tip = 'The order is competitive by price among visible orders on the same side at this location.';
     if (!quoteMatches) tip = 'The regional book does not show the same order and price. Wait for the snapshots to align before acting.';
     else if (!best) tip = 'No other visible orders on this side at this location. Check regional history for trading volume.';
@@ -255,7 +240,7 @@ export class Market {
     if (quoteMatches && crosses) tip = 'The next competitive tick crosses a visible opposing order. Check the market window before pricing it as a resting order.';
     let fee = null;
     let feeError = null;
-    if (quoteMatches && shouldReprice && !crosses && getFees) {
+    if (getFees && ((quoteMatches && shouldReprice && !crosses) || batch.profitability)) {
       try {
         fee = await getFees(order.location_id, character.id);
       } catch (error) {
@@ -263,17 +248,27 @@ export class Market {
         feeError = error.message;
       }
     }
-    const estimatedFee = fee?.broker_percent == null ? null : relistFee(order, competitive, fee.broker_percent, fee.relist_discount_percent);
-    const { names, error: nameError } = await this.universe.itemNames([order.type_id]);
+    const recommended = quoteMatches && shouldReprice && !crosses ? competitive : null;
+    const estimatedFee = fee?.broker_percent == null || recommended === null ? null : relistFee(order, recommended, fee.broker_percent, fee.relist_discount_percent);
+    const { names, error: nameError } = batch.names ?? await this.universe.itemNames([order.type_id]);
     const itemName = names.get(order.type_id) ?? null;
     return {
       order: { ...visibleOrder(order), item_name: itemName }, own_freshness: own.freshness, market_freshness: book.freshness,
       wallet: walletLabel(character),
       order_and_price_match_market: quoteMatches,
       best_competing_order: best ? { ...best, item_name: itemName } : null,
+      same_price_competing_orders: atPrice.length,
+      same_price_competing_units: atPrice.reduce((total, row) => total + row.volume_remain, 0),
+      price_competitive: quoteMatches ? better.length === 0 : null,
       better_priced_orders: quoteMatches ? better.length : null,
       units_on_better_priced_orders: quoteMatches ? better.reduce((sum, candidate) => sum + candidate.volume_remain, 0) : null,
       next_competitive_price_isk: quoteMatches ? competitive : null,
+      recommended_reprice_isk: recommended,
+      additional_escrow_isk: order.is_buy_order && recommended !== null ? Math.max(0,
+        Math.round((recommended * order.volume_remain - (order.escrow ?? order.price * order.volume_remain)) * 100) / 100) : null,
+      best_opposing_price_isk: order.is_buy_order
+        ? bestOrders(atLocation.filter((row) => !ids.has(row.order_id))).asks[0]?.price ?? null
+        : bestOrders(eligible.orders.filter((row) => !ids.has(row.order_id))).bids[0]?.price ?? null,
       next_tick_crosses_visible_order: quoteMatches ? crosses : null,
       estimated_relisting_fee_isk: estimatedFee,
       fee_inputs: fee, fee_lookup_error: feeError, name_lookup_error: nameError,

@@ -1,7 +1,65 @@
-import { groupAssets, packagedTradingStock } from './character.js';
-import { UserError } from './config.js';
+import { groupAssets, packagedTradingStock, sellToBids } from './character.js';
+import { assetsScope, scope, time, UserError, walletScope } from './config.js';
 import { inventoryBasis, orderHistoryOwner, reconcile, sinceDate, walletLabel } from './wallet.js';
-import { isk } from './trade-math.js';
+import { oldestFirst, reserveListingBasis, summarizeSales } from './ledger.js';
+import { isk, profitability } from './trade-math.js';
+
+const earliest = (rows) => rows.reduce((first, row) => !first || row.date < first ? row.date : first, null);
+const latest = (rows) => rows.reduce((last, row) => !last || row.date > last ? row.date : last, null);
+const marketValue = (rows) => isk(rows.reduce((total, row) => total + row.price * row.volume_remain, 0));
+
+export function walletReconciliation(balance, recorded, transactionSync, journalFreshness) {
+  const journal = [...recorded.journal].sort(oldestFirst);
+  const latestBalance = journal.findLast((entry) => Number.isFinite(entry.balance));
+  const difference = latestBalance ? isk(balance.available_isk - latestBalance.balance) : null;
+  const freshnessDiffers = (balance.freshness?.last_modified ?? balance.freshness?.fetched_at)
+    !== (journalFreshness?.last_modified ?? journalFreshness?.fetched_at);
+  return {
+    wallet_balance_isk: balance.available_isk, latest_journal_balance_isk: latestBalance?.balance ?? null,
+    difference_isk: difference, status: difference === null ? 'unavailable' : difference === 0 ? 'reconciled' : 'pending_reconciliation',
+    possible_reason: difference === null ? 'journal_balance_unavailable' : difference === 0 ? null
+      : freshnessDiffers ? 'different_source_freshness' : 'unexplained_balance_difference',
+    missing_records_confirmed: false,
+    latest_transaction_at: latest(recorded.transactions), latest_journal_at: latest(recorded.journal),
+    latest_journal_balance_at: latestBalance?.date ?? null, latest_journal_balance_entry_id: latestBalance?.id ?? null,
+    earliest_transaction_at: earliest(recorded.transactions), earliest_journal_at: earliest(recorded.journal),
+    coverage: { retained_transactions: recorded.transactions.length, retained_journal_entries: recorded.journal.length,
+      transaction_backfill_cursor: transactionSync.next_from_id, esi_transaction_window_exhausted: transactionSync.source_window_exhausted },
+    freshness: { wallet: balance.freshness, transactions: transactionSync.freshness, journal: journalFreshness },
+  };
+}
+
+function orderEvidence(snapshots, history, active) {
+  const seen = new Map();
+  const evidence = [...history, ...active];
+  for (const snapshot of [...snapshots].sort((a, b) => a.at.localeCompare(b.at))) {
+    const ids = new Set(snapshot.orders.map((row) => row.order_id));
+    for (const [id, order] of seen) {
+      if (!ids.has(id)) {
+        evidence.push({ ...order, first_missing_at: snapshot.at });
+        seen.delete(id);
+      }
+    }
+    for (const row of snapshot.orders) {
+      const observed = seen.get(row.order_id);
+      if (!observed || observed.issued !== row.issued || observed.price !== row.price || observed.volume_remain !== row.volume_remain) evidence.push(row);
+      seen.set(row.order_id, row);
+    }
+  }
+  return evidence;
+}
+
+export function listingEstimate(price, quantity, basis, tax, additionalFee = 0) {
+  const proceeds = isk(price * quantity * (1 - tax / 100));
+  const full = basis?.fifo_matched_quantity === quantity;
+  const costs = additionalFee + (basis?.historical_listing_fees_remaining_isk ?? 0);
+  return {
+    asking_price_isk: price, gross_asking_value_isk: isk(price * quantity), expected_after_tax_proceeds_isk: proceeds,
+    estimated_unrealized_profit_isk: full ? isk(proceeds - basis.fifo_cost_isk - costs) : null,
+    break_even_sell_price_isk: full ? profitability({ buy_price: (basis.fifo_cost_isk + costs) / quantity,
+      sell_price: price, quantity, buy_mode: 'immediate', sell_mode: 'immediate', sales_tax_percent: tax }).minimum_break_even_sell_tick_isk : null,
+  };
+}
 
 export function orderChanges(snapshots, history, since) {
   const live = new Map();
@@ -46,6 +104,302 @@ export class Portfolio {
     Object.assign(this, { wallet, market, character, universe });
   }
 
+  ledger(account, from, active, includePersonal) {
+    const owner = orderHistoryOwner(account);
+    const snapshots = this.wallet.store.history(owner, 'active_orders');
+    const terminal = this.wallet.store.history(owner, 'terminal_orders');
+    const recorded = this.wallet.records(account);
+    const personal = includePersonal ? this.wallet.personalRecords(account) : null;
+    const personalOwner = orderHistoryOwner({ id: account.id, clientId: account.clientId });
+    const personalOrders = personal ? orderEvidence(this.wallet.store.history(personalOwner, 'active_orders'),
+      this.wallet.store.history(personalOwner, 'terminal_orders'), []) : [];
+    const fifo = reconcile(recorded.transactions, recorded.journal, from, personal, {
+      wallet: walletLabel(account), characterId: account.id, orders: orderEvidence(snapshots, terminal, active), personalOrders,
+    });
+    const reservations = reserveListingBasis(fifo.lots, active);
+    for (const [id, basis] of reservations.byOrder) {
+      basis.historical_listing_fees_remaining_isk = fifo.order_fee_balance.get(String(id)) ?? null;
+    }
+    return { recorded, fifo, personal, snapshots, terminal, ...reservations };
+  }
+
+  async syncPersonal(account, required) {
+    if (!account.corporation_id || !required) return null;
+    try {
+      const personal = await this.wallet.account({ wallet: 'personal', character_id: account.id });
+      const sync = await this.wallet.syncTransactions(personal, undefined, 1);
+      const journal = await this.wallet.syncJournal(personal);
+      return { status: 'available', transactions_freshness: sync.freshness, journal_freshness: journal };
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      return { status: this.wallet.personalRecords(account)?.transactions.length ? 'retained_only' : 'unavailable', error: error.message };
+    }
+  }
+
+  async marketDepth({ type_id, location_id, region_id, quantity }, context) {
+    if (!location_id || !region_id || !quantity || !context.own) return { status: 'unavailable', error: context.error ?? null };
+    const key = `${region_id}:${type_id}`;
+    if (!context.books.has(key)) context.books.set(key, Promise.resolve().then(() => this.market.regionBook(type_id, region_id)));
+    try {
+      const book = await context.books.get(key);
+      const eligible = await this.market.eligibleOrders(book.data, location_id, region_id, context.routes);
+      const bids = eligible.orders.filter((row) => row.is_buy_order && !context.own.has(row.order_id)).sort((a, b) => b.price - a.price);
+      const asks = eligible.orders.filter((row) => !row.is_buy_order && !context.own.has(row.order_id)).sort((a, b) => a.price - b.price);
+      return { status: 'available', best_bid_isk: bids[0]?.price ?? null, best_ask_isk: asks[0]?.price ?? null,
+        immediate_liquidation: context.tax == null ? null : sellToBids(bids, quantity, context.tax),
+        unresolved_ranged_buy_orders: eligible.unresolved, freshness: book.freshness };
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      return { status: 'unavailable', error_code: error.code, error: error.message };
+    }
+  }
+
+  async quoteContext(account, orders, location_id) {
+    const context = { tax: null, broker: null, books: new Map(), routes: new Map() };
+    try {
+      context.own = await this.market.ownOrderIds(account, orders);
+      const fee = await this.character.fees({ character_id: account.id, location_id });
+      context.tax = fee.sales_tax_percent;
+      context.broker = fee.broker_percent;
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      context.error = error.message;
+    }
+    return context;
+  }
+
+  async reviewOrders({ only_noncompetitive = false, include_profitability = false, include_market_history = false,
+    limit = 25, offset = 0, broker_fee_percent, ...input }) {
+    const account = this.wallet.usesCorporation(input) ? await this.wallet.account(input)
+      : this.wallet.sso.session(scope, input.character_id);
+    const own = await this.market.characterOrders(account, false);
+    const active = own.data.filter((row) => account.corporation_id || row.is_corporation !== true)
+      .sort((a, b) => String(a.order_id).length - String(b.order_id).length || String(a.order_id).localeCompare(String(b.order_id)));
+    const ids = await this.market.ownOrderIds(account, own.data);
+    const page = active.slice(offset, offset + limit);
+    const names = await this.universe.itemNames(page.map(({ type_id }) => type_id));
+    const context = { own, ids, names, books: new Map(), routes: new Map(), profitability: include_profitability };
+    const fees = new Map();
+    const histories = new Map();
+    const getFees = (location_id) => {
+      if (!fees.has(location_id)) fees.set(location_id, this.character.fees({ character_id: account.id, location_id, broker_fee_percent }));
+      return fees.get(location_id);
+    };
+    const basis = include_profitability && (account.corporation_id || account.scopes?.includes(walletScope))
+      ? this.ledger(account, sinceDate(), active, true).byOrder : new Map();
+    const started = performance.now();
+    const results = [];
+    let examined = 0;
+    for (const order of page) {
+      if (examined > 0 && performance.now() - started >= 8_000) break;
+      examined += 1;
+      let review;
+      try {
+        review = await this.market.review(order.order_id, account, getFees, context);
+      } catch (error) {
+        if (!(error instanceof UserError)) throw error;
+        results.push({ order: { ...order, item_name: names.names.get(order.type_id) ?? null },
+          error_code: error.code, error: error.message, retry_at: error.retryAt ? new Date(error.retryAt).toISOString() : null });
+        continue;
+      }
+      if (only_noncompetitive && review.price_competitive === true) continue;
+      if (include_profitability && review.fee_inputs) {
+        const { sales_tax_percent: tax, broker_percent: broker } = review.fee_inputs;
+        const next = review.recommended_reprice_isk;
+        const acquisition = basis.get(order.order_id);
+        const quantity = order.volume_remain;
+        if (!order.is_buy_order) {
+          review.acquisition = acquisition ?? null;
+          review.profitability = {
+            current: listingEstimate(order.price, quantity, acquisition, tax),
+            repriced: next !== null && review.estimated_relisting_fee_isk !== null
+              ? listingEstimate(next, quantity, acquisition, tax, review.estimated_relisting_fee_isk) : null,
+          };
+        } else if (broker !== null && review.best_opposing_price_isk > 0) {
+          const estimate = (buy_price, other_cost_isk) => profitability({ buy_price, sell_price: review.best_opposing_price_isk, quantity,
+            buy_mode: 'immediate', sell_mode: 'listing', sales_tax_percent: tax, sell_broker_percent: broker, other_cost_isk });
+          review.profitability = { assumption: 'Both sides fill at the order price and the current best visible ask; original buy listing fees may be sunk.',
+            current: estimate(order.price, 0), repriced: next !== null && review.estimated_relisting_fee_isk !== null ? estimate(next, review.estimated_relisting_fee_isk) : null };
+        }
+      }
+      if (include_market_history) {
+        const key = `${order.region_id}:${order.type_id}`;
+        if (!histories.has(key)) histories.set(key, this.market.history(order));
+        try {
+          const history = await histories.get(key);
+          review.market_history = { average_daily_regional_volume: history.average_daily_regional_volume, days_requested: history.days_requested, freshness: history.freshness };
+        } catch (error) {
+          if (!(error instanceof UserError)) throw error;
+          review.market_history = { error_code: error.code, error: error.message };
+        }
+      }
+      results.push(review);
+    }
+    results.sort((a, b) => Number(b.price_competitive === false) - Number(a.price_competitive === false)
+      || (b.units_on_better_priced_orders ?? 0) - (a.units_on_better_priced_orders ?? 0) || String(a.order.order_id).localeCompare(String(b.order.order_id)));
+    return { character: { id: account.id, name: account.name }, wallet: walletLabel(account), freshness: own.freshness,
+      total_active_orders: active.length, examined, reviews: results, name_lookup_error: names.error,
+      partial: examined < page.length || results.some((row) => row.error || row.market_history?.error || row.fee_lookup_error),
+      next_offset: offset + examined < active.length ? offset + examined : null,
+      priority_note: 'Pages follow order ID. Results on each page rank price competition; priority among orders at the same price is unknown.' };
+  }
+
+  async positions({ station = 'Jita', limit = 10, offset = 0, include_market_history = true, ...input }) {
+    const account = await this.wallet.account(input);
+    this.wallet.sso.session(assetsScope, account.id);
+    const venue = await this.universe.station(station);
+    const balance = await this.wallet.accountBalance(account);
+    const own = await this.market.characterOrders(account, false);
+    const orders = own.data.filter((row) => account.corporation_id || row.is_corporation !== true);
+    const assets = await this.character.fetchTradingAssets(account);
+    const ledger = this.ledger(account, '1970-01-01T00:00:00Z', orders, true);
+    const totals = new Map();
+    const position = (type) => {
+      if (!totals.has(type)) totals.set(type, { type_id: type, available_inventory: 0, awaiting_collection: 0,
+        active_buy_quantity: 0, active_sell_quantity: 0, known_escrow_isk: 0, missing_escrow_orders: 0,
+        gross_asking_value_isk: 0, at_station_quantity: 0, listed_basis_known_isk: 0, listed_basis_matched_quantity: 0,
+        known_historical_listing_fees_isk: 0, listings_missing_fee_evidence: 0 });
+      return totals.get(type);
+    };
+    for (const group of groupAssets(assets.data)) {
+      if (!packagedTradingStock(group)) continue;
+      const row = position(group.type_id);
+      row.available_inventory += group.packaged_in_hangar;
+      row.awaiting_collection += group.packaged_in_corporation_deliveries ?? 0;
+      if (group.location_id === venue.location_id) row.at_station_quantity += packagedTradingStock(group);
+    }
+    for (const order of orders) {
+      const row = position(order.type_id);
+      if (order.is_buy_order) {
+        row.active_buy_quantity += order.volume_remain;
+        if (Number.isFinite(order.escrow)) row.known_escrow_isk += order.escrow;
+        else row.missing_escrow_orders += 1;
+      } else {
+        row.active_sell_quantity += order.volume_remain;
+        row.gross_asking_value_isk += order.price * order.volume_remain;
+        const basis = ledger.byOrder.get(order.order_id);
+        row.listed_basis_known_isk += basis?.fifo_cost_isk ?? 0;
+        row.listed_basis_matched_quantity += basis?.fifo_matched_quantity ?? 0;
+        if (basis?.historical_listing_fees_remaining_isk == null) row.listings_missing_fee_evidence += 1;
+        else row.known_historical_listing_fees_isk += basis.historical_listing_fees_remaining_isk;
+      }
+    }
+    for (const product of ledger.fifo.products) position(product.type_id).realized_to_date = product;
+    const sorted = [...totals.values()].sort((a, b) => a.type_id - b.type_id);
+    const page = sorted.slice(offset, offset + limit);
+    const names = await this.universe.itemNames(page.map(({ type_id }) => type_id));
+    const quote = await this.quoteContext(account, orders, venue.location_id);
+    const positions = [];
+    const start = performance.now();
+    for (const row of page) {
+      if (positions.length && performance.now() - start >= 8_000) break;
+      const holdings = row.available_inventory + row.awaiting_collection;
+      const stock = inventoryBasis(ledger.rest.get(row.type_id), holdings);
+      const listed = row.active_sell_quantity;
+      const knownCost = (stock.fifo_cost_isk ?? 0) + row.listed_basis_known_isk;
+      const unknownQuantity = stock.unknown_basis_quantity + listed - row.listed_basis_matched_quantity;
+      const depth = await this.marketDepth({ ...venue, type_id: row.type_id, quantity: row.at_station_quantity || 1 }, quote);
+      let history = null;
+      if (include_market_history) {
+        try {
+          const stats = await this.market.history({ type_id: row.type_id, region_id: venue.region_id });
+          history = { average_daily_regional_volume: stats.average_daily_regional_volume, days_requested: stats.days_requested, freshness: stats.freshness };
+        } catch (error) {
+          if (!(error instanceof UserError)) throw error;
+          history = { error_code: error.code, error: error.message };
+        }
+      }
+      const listing = listed && quote.tax != null ? listingEstimate(row.gross_asking_value_isk / listed, listed, {
+        fifo_matched_quantity: row.listed_basis_matched_quantity, fifo_cost_isk: row.listed_basis_known_isk,
+        historical_listing_fees_remaining_isk: row.known_historical_listing_fees_isk,
+      }, quote.tax) : null;
+      let stockEstimate = null;
+      if (holdings && depth.best_ask_isk != null && quote.tax != null && quote.broker != null) {
+        const value = depth.best_ask_isk * holdings;
+        const brokerFee = isk(Math.max(100, value * quote.broker / 100));
+        stockEstimate = listingEstimate(depth.best_ask_isk, holdings, stock, quote.tax, brokerFee);
+        stockEstimate.estimated_listing_fee_isk = brokerFee;
+        stockEstimate.expected_sale_proceeds_after_fees_isk = isk(stockEstimate.expected_after_tax_proceeds_isk - brokerFee);
+        stockEstimate.break_even_sell_price_isk = stock.fifo_matched_quantity === holdings ? profitability({
+          buy_price: stock.fifo_cost_isk / holdings, sell_price: depth.best_ask_isk, quantity: holdings,
+          buy_mode: 'immediate', sell_mode: 'listing', sales_tax_percent: quote.tax, sell_broker_percent: quote.broker,
+        }).minimum_break_even_sell_tick_isk : null;
+      }
+      positions.push({ ...row, item_name: names.names.get(row.type_id) ?? null,
+        known_escrow_isk: isk(row.known_escrow_isk), gross_asking_value_isk: isk(row.gross_asking_value_isk),
+        known_committed_isk: isk(knownCost + row.known_escrow_isk),
+        total_isk_committed: unknownQuantity || row.missing_escrow_orders || assets.corporation_deliveries?.status === 'unavailable'
+          ? null : isk(knownCost + row.known_escrow_isk),
+        inventory_cost_basis: stock, listed_cost_basis_isk: row.listed_basis_matched_quantity ? isk(row.listed_basis_known_isk) : null,
+        cost_basis_confidence: unknownQuantity ? stock.fifo_matched_quantity || row.listed_basis_matched_quantity ? 'partial' : 'unknown' : 'estimated',
+        listing, stock_at_reference_ask: stockEstimate, market: { ...depth, immediate_liquidation: row.at_station_quantity ? depth.immediate_liquidation ?? null : null },
+        market_history: history, average_holding_seconds: row.realized_to_date?.average_holding_seconds ?? null });
+    }
+    return { character: { id: account.id, name: account.name }, wallet: walletLabel(account), available_cash_isk: balance.available_isk,
+      venue, positions, total_positions: sorted.length, next_offset: offset + positions.length < sorted.length ? offset + positions.length : null,
+      corporation_deliveries: assets.corporation_deliveries,
+      attribution: { available_stock: 'Character personal hangar', awaiting_collection: 'Corporation-wide Market Deliveries',
+        cost_basis: ledger.personal ? 'Estimated shared FIFO across the selected division and personal wallet' : 'Retained transactions in the selected wallet' },
+      freshness: { wallet: balance.freshness, orders: own.freshness, assets: assets.freshness },
+      note: 'Cash, escrow, acquisition cost, asking value and realized profit are reported separately. Immediate liquidation covers available stock at the selected station. Reference ask scenarios use that station’s fee inputs and exclude hauling.' };
+  }
+
+  async performance({ period = '30d', group_by = 'day', include_products = true, history_pages = 2, ...input }) {
+    const account = await this.wallet.account(input);
+    const days = Number(period.slice(0, -1));
+    const from = sinceDate(undefined, days);
+    const sync = await this.wallet.syncTransactions(account, undefined, history_pages);
+    const journalFreshness = await this.wallet.syncJournal(account);
+    const personal = await this.syncPersonal(account, true);
+    const { recorded, fifo } = this.ledger(account, from, [], true);
+    const buckets = new Map();
+    const bucket = (date) => {
+      const day = date.slice(0, 10);
+      const at = new Date(`${day}T00:00:00Z`);
+      const key = group_by === 'month' ? date.slice(0, 7) : group_by === 'week'
+        ? new Date(at.valueOf() - ((at.getUTCDay() + 6) % 7) * time.day).toISOString().slice(0, 10) : day;
+      if (!buckets.has(key)) buckets.set(key, { key, sales: [], purchases: 0, proceeds: 0, fees: 0, taxes: 0, relist: 0 });
+      return buckets.get(key);
+    };
+    let grossBuys = 0;
+    let grossSales = 0;
+    for (const row of recorded.transactions) {
+      if (row.is_personal === false || row.date < from) continue;
+      const value = row.quantity * row.unit_price;
+      if (row.is_buy) { grossBuys += value; bucket(row.date).purchases += value; }
+      else { grossSales += value; bucket(row.date).proceeds += value; }
+    }
+    for (const sale of fifo.sales) bucket(sale.date).sales.push(sale);
+    for (const charge of fifo.journal_charges) {
+      const series = bucket(charge.date);
+      if (charge.field === 'sales_taxes_isk') series.taxes += charge.amount;
+      else series.fees += charge.amount;
+      if (charge.is_relisting) series.relist += charge.amount;
+    }
+    const total = summarizeSales(fifo.sales, fifo.unallocated);
+    const acquired = total.matched_acquisition_cost_isk;
+    const capital = fifo.known_inventory_isk_days;
+    const products = include_products ? fifo.products.sort((a, b) => b.sales_proceeds_isk - a.sales_proceeds_isk).slice(0, 50) : [];
+    const named = await this.universe.withItemNames(products);
+    return { wallet: walletLabel(account), since: from, group_by, personal_basis: personal,
+      total: { ...total, gross_market_purchases_isk: isk(grossBuys), gross_market_sales_isk: isk(grossSales),
+        fees: fifo.fees, net_roi: acquired && total.net_realized_profit_isk !== null ? total.net_realized_profit_isk / acquired : null,
+        estimated_net_roi: acquired && total.estimated_net_realized_profit_isk !== null ? total.estimated_net_realized_profit_isk / acquired : null,
+        average_net_profit_per_sale_isk: total.completed_sale_count && total.net_realized_profit_isk !== null
+          ? isk(total.net_realized_profit_isk / total.completed_sale_count) : null,
+        known_inventory_isk_days: capital, average_known_inventory_capital_isk: capital ? isk(capital / days) : null,
+        capital_turnover: capital ? grossSales / (capital / days) : null,
+        net_isk_per_day_per_isk_committed: capital && total.net_realized_profit_isk !== null ? total.net_realized_profit_isk / capital : null },
+      series: [...buckets.values()].sort((a, b) => a.key.localeCompare(b.key)).map((row) => ({ period: row.key,
+        gross_market_purchases_isk: isk(row.purchases), gross_market_sales_isk: isk(row.proceeds), ...summarizeSales(row.sales, fifo.unallocated),
+        recorded_fees_isk: isk(row.fees), recorded_sales_taxes_isk: isk(row.taxes), recorded_relisting_isk: isk(row.relist) })),
+      products: named.rows, total_products: fifo.products.length, name_lookup_error: named.error, historical_portfolio_valuation: null,
+      coverage: { first_transaction_at: earliest(recorded.transactions), first_journal_at: earliest(recorded.journal),
+        next_transaction_backfill_id: sync.next_from_id, esi_transaction_window_exhausted: sync.source_window_exhausted },
+      freshness: { transactions: sync.freshness, journal: journalFreshness },
+      note: 'Trading income uses market executions only. Capital efficiency uses only known FIFO acquisition costs while held and excludes escrow and unknown opening stock. Period journal charges are separate from costs allocated to executions.' };
+  }
+
   async summarize({ since, history_pages = 2, limit = 10, include_personal_cost_basis = true, ...walletInput }) {
     const from = sinceDate(since);
     const account = await this.wallet.account(walletInput);
@@ -56,35 +410,18 @@ export class Portfolio {
     const terminal = await this.market.characterOrders(account, true);
     const assets = await this.character.fetchTradingAssets(account);
     const prices = await this.universe.get('/markets/prices/');
-    let personalBasis = null;
-    let personalRecords = null;
-    if (account.corporation_id && include_personal_cost_basis) {
-      try {
-        const personal = await this.wallet.account({ wallet: 'personal', character_id: account.id });
-        const sync = await this.wallet.syncTransactions(personal, undefined, 1);
-        const journal = await this.wallet.syncJournal(personal);
-        personalBasis = { status: 'available', transactions_freshness: sync.freshness, journal_freshness: journal };
-      } catch (error) {
-        if (!(error instanceof UserError)) throw error;
-        personalBasis = { status: 'unavailable', error: error.message };
-      }
-      personalRecords = this.wallet.personalRecords(account);
-      if (personalBasis.status === 'unavailable' && personalRecords?.transactions.length) personalBasis.status = 'retained_only';
-    }
+    const personalBasis = await this.syncPersonal(account, include_personal_cost_basis);
 
     const selectedOrders = account.corporation_id ? orders.data : orders.data.filter((row) => row.is_corporation !== true);
     const bids = selectedOrders.filter((row) => row.is_buy_order);
     const asks = selectedOrders.filter((row) => !row.is_buy_order);
-    const value = (rows) => isk(rows.reduce((total, row) => total + row.price * row.volume_remain, 0));
     const knownEscrow = bids.filter((row) => Number.isFinite(row.escrow));
     const reportedEscrow = isk(knownEscrow.reduce((total, row) => total + row.escrow, 0));
-    const recorded = this.wallet.records(account);
-    const fifo = reconcile(recorded.transactions, recorded.journal, from, personalRecords);
+    const { recorded, fifo, personal: personalRecords, snapshots, terminal: retainedOrders, rest, byOrder } =
+      this.ledger(account, from, selectedOrders, include_personal_cost_basis);
     const ranked = fifo.products.sort((a, b) => b.realized_profit_on_matched_units_isk - a.realized_profit_on_matched_units_isk);
-    const realized = ranked.reduce((total, row) => total + row.realized_profit_on_matched_units_isk, 0);
     const archivedTrades = recorded.transactions.filter((trade) => trade.is_personal !== false);
     const periodTrades = archivedTrades.filter((trade) => trade.date >= from);
-    const earliest = (rows) => rows.reduce((first, row) => !first || row.date < first ? row.date : first, null);
     const averagePrices = new Map(prices.data.filter((row) => row.average_price > 0).map((row) => [row.type_id, row.average_price]));
     const inventory = new Map();
     for (const row of groupAssets(assets.data)) {
@@ -97,14 +434,13 @@ export class Portfolio {
     const positions = [...inventory].map(([type_id, { hangar, deliveries }]) => {
       const unit = averagePrices.get(type_id) ?? null;
       const quantity = hangar + deliveries;
-      const basis = inventoryBasis(fifo.lots.get(type_id), quantity);
+      const basis = inventoryBasis(rest.get(type_id), quantity);
       return { type_id, quantity, personal_hangar_quantity: hangar, corporation_deliveries_quantity: deliveries, reference_unit_price_isk: unit,
         reference_value_isk: unit === null ? null : isk(unit * quantity), ...basis,
         unrealized_on_matched_units_isk: unit === null || basis.fifo_cost_isk === null ? null : isk(unit * basis.fifo_matched_quantity - basis.fifo_cost_isk) };
     }).sort((a, b) => (b.reference_value_isk ?? -1) - (a.reference_value_isk ?? -1));
-    const owner = orderHistoryOwner(account);
     const activeOrders = [...selectedOrders].sort((a, b) => b.price * b.volume_remain - a.price * a.volume_remain).slice(0, limit);
-    const changes = orderChanges(this.wallet.store.history(owner, 'active_orders'), this.wallet.store.history(owner, 'terminal_orders'), from);
+    const changes = orderChanges(snapshots, retainedOrders, from);
     const changeFields = ['observed_quantity_reductions', 'first_observed_terminal_orders', 'disappeared_pending_history'];
     const { names, error: nameError } = await this.universe.itemNames([
       ...activeOrders, ...positions.slice(0, limit), ...ranked.slice(0, limit), ...changeFields.flatMap((field) => changes[field]),
@@ -112,14 +448,26 @@ export class Portfolio {
     const nameRows = (rows) => rows.map((row) => ({ ...row, item_name: names.get(row.type_id) ?? null }));
     for (const field of changeFields) changes[field] = nameRows(changes[field]);
     const stockValue = (field) => isk(positions.reduce((total, row) => total + row[field] * (row.reference_unit_price_isk ?? 0), 0));
+    const quote = activeOrders.some((order) => byOrder.has(order.order_id)) ? await this.quoteContext(account, selectedOrders) : null;
+    const listed = [];
+    const quoteStarted = performance.now();
+    for (const order of nameRows(activeOrders)) {
+      const basis = byOrder.get(order.order_id);
+      if (!basis) { listed.push(order); continue; }
+      const depth = performance.now() - quoteStarted < 5_000
+        ? await this.marketDepth({ ...order, quantity: order.volume_remain }, quote) : { status: 'deferred' };
+      listed.push({ ...order, acquisition: basis, sales_tax_percent: quote.tax, fee_lookup_error: quote.error ?? null,
+        proceeds: quote.tax == null ? null : listingEstimate(order.price, order.volume_remain, basis, quote.tax), liquidation: depth });
+    }
     return {
       character: { id: account.id, name: account.name }, since: from, available_isk: balance.available_isk,
       wallet: walletLabel(account), order_attribution: account.corporation_id ? 'Orders issued by this character in the selected corporation division' : 'Character orders in the personal wallet',
-      capital: { active_buy_order_value_isk: value(bids), esi_reported_buy_escrow_isk: reportedEscrow,
-        buy_orders_missing_escrow: bids.length - knownEscrow.length, active_sell_listing_value_isk: value(asks),
+      capital: { active_buy_order_value_isk: marketValue(bids), esi_reported_buy_escrow_isk: reportedEscrow,
+        buy_orders_missing_escrow: bids.length - knownEscrow.length, active_sell_listing_value_isk: marketValue(asks),
         active_buy_orders: bids.length, active_sell_orders: asks.length,
         corporate_orders_visible: account.corporation_id ? orders.data.length : orders.data.length - selectedOrders.length },
-      active_orders: nameRows(activeOrders), name_lookup_error: nameError,
+      active_orders: listed, name_lookup_error: nameError,
+      wallet_reconciliation: walletReconciliation(balance, { ...recorded, transactions: archivedTrades }, transactionSync, journalFreshness),
       inventory: { packaged_hangar_reference_value_isk: stockValue('personal_hangar_quantity'),
         packaged_deliveries_reference_value_isk: assets.corporation_deliveries?.status === 'available' ? stockValue('corporation_deliveries_quantity') : null,
         packaged_stock_reference_value_isk: isk(positions.reduce((total, row) => total + (row.reference_value_isk ?? 0), 0)),
@@ -130,12 +478,11 @@ export class Portfolio {
         fifo_source: !account.corporation_id ? 'Retained personal market purchases and sales.'
           : personalRecords?.transactions.length ? 'Retained trades from the selected corporation division and personal wallet share one FIFO inventory by item type. This assumes both wallets trade the same stock.'
             : 'Retained purchases and sales from the selected corporation division.' },
-      realized: { realized_profit_on_matched_units_isk: isk(realized), matched_units: ranked.reduce((total, row) => total + row.matched_units, 0),
-        unmatched_units: ranked.reduce((total, row) => total + row.unmatched_units, 0),
+      realized: { ...summarizeSales(fifo.sales, fifo.unallocated), unallocated_fees_isk: fifo.fees.unallocated_fees_isk,
         gross_market_purchases_isk: isk(periodTrades.filter((row) => row.is_buy).reduce((total, row) => total + row.unit_price * row.quantity, 0)),
         gross_market_sales_isk: isk(periodTrades.filter((row) => !row.is_buy).reduce((total, row) => total + row.unit_price * row.quantity, 0)),
         fees_and_escrow_in_period: fifo.fees, products: nameRows(ranked.slice(0, limit)), total_products: ranked.length,
-        note: 'FIFO uses retained purchases per item type across locations. Matched profit includes fees with an explicit wallet transaction link. Period fees also include unlinked costs and should not be deducted from matched profit a second time without reconciling them. Non-market inputs and unknown starting inventory can leave cost basis incomplete.' },
+        note: 'FIFO matches retained purchases per item type across locations. Net after allocated fees is provisional when charges or opening lots are unknown. Period fee totals include allocated and unallocated charges.' },
       order_changes: changes,
       retained_history: { transactions: archivedTrades.length, first_transaction_at: earliest(archivedTrades),
         journal_entries: recorded.journal.length, first_journal_at: earliest(recorded.journal),

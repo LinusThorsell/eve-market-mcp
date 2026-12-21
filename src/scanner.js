@@ -14,7 +14,9 @@ export class Scanner {
     const venue = await this.universe.station(station);
     if (region_id && venue.region_id !== region_id) throw new UserError('The selected station is in a different region.');
     const book = await this.market.bulkRegion(venue.region_id);
-    if (!book) return { status: 'loading_regional_snapshot', venue, message: 'A paced regional snapshot is being collected. Check again in 30 seconds.' };
+    const collection = this.market.scanStatus(venue.region_id);
+    if (!book) return { status: collection.status === 'failed' ? 'regional_snapshot_failed' : 'loading_regional_snapshot',
+      venue, collection, message: collection.last_error?.message ?? 'A paced regional snapshot is being collected. Check eve_market_scan_status for progress.' };
 
     const balance = await this.wallet.accountBalance(account);
     const available = Math.min(balance.available_isk, budget ?? Infinity);
@@ -63,7 +65,9 @@ export class Scanner {
     let examined = 0;
     let pause = null;
     const window = shortlist.slice(candidate_offset, candidate_offset + Math.min(limit + 5, 25));
+    const screenStarted = performance.now();
     for (const candidate of window) {
+      if (examined > 0 && performance.now() - screenStarted >= 4_000) break;
       const { type_id, market } = candidate;
       const projected = await this.market.eligibleOrders(market.orders, venue.location_id, venue.region_id, routes, venue.system_id);
       const bids = projected.orders.filter((row) => row.is_buy_order).sort((a, b) => b.price - a.price);
@@ -77,7 +81,7 @@ export class Scanner {
         history = await this.market.history({ type_id, region_id: venue.region_id, days: history_days });
       } catch (error) {
         if (!(error instanceof UserError)) throw error;
-        if (error.message.startsWith('ESI found no resource')) { examined += 1; continue; }
+        if (error.code === 'ESI_NOT_FOUND' || error.context?.http_status === 404) { examined += 1; continue; }
         pause = error.message;
         break;
       }
@@ -100,7 +104,8 @@ export class Scanner {
     }
     const { names, error: nameError } = await this.universe.itemNames(pause ? [] : results.map((item) => item.type_id));
     return {
-      status: pause ? 'partial' : 'complete', venue, wallet: balance.wallet, budget_isk: available, fees,
+      status: book.freshness.stale ? 'stale_snapshot' : pause || candidate_offset + examined < shortlist.length ? 'partial' : 'complete',
+      venue, collection, wallet: balance.wallet, budget_isk: available, fees,
       market_freshness: book.freshness, wallet_freshness: balance.freshness, assets_freshness: assets.freshness,
       corporation_deliveries: assets.corporation_deliveries, name_lookup_error: nameError,
       own_orders_freshness: reconciliation.freshness,

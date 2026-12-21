@@ -71,10 +71,11 @@ export class Sso {
     const saved = characterId && (active?.id !== characterId || active.clientId !== this.config.clientId)
       ? this.store.get(`auth:${this.config.clientId}:${characterId}`) : active;
     if (!this.config.clientId) throw new UserError('Set EVE_CLIENT_ID in .env to enable character orders.');
-    if (!saved || saved.clientId !== this.config.clientId || saved.revoked) throw new UserError(loginCommand);
+    if (!saved || saved.clientId !== this.config.clientId || saved.revoked) throw new UserError(loginCommand, { code: 'AUTHORIZATION_REQUIRED' });
     if (!(saved.scopes || [scope]).includes(requiredScope)) {
       const option = corporationScopes.includes(requiredScope) ? ' with --corporation or set EVE_CORPORATION_WALLET_DIVISION' : '';
-      throw new UserError(`Enable ${requiredScope} in your EVE app and run the EVE login command again for this character${option}.`);
+      throw new UserError(`Enable ${requiredScope} in your EVE app and run the EVE login command again for this character${option}.`,
+        { code: 'MISSING_PERMISSION', context: { required_scope: requiredScope } });
     }
     return saved;
   }
@@ -163,8 +164,13 @@ export class Sso {
     const current = this.session(requiredScope, id);
     if (current.id !== id) throw new UserError('The authorized EVE character changed. Run the tool again.');
     if (current.exp > Date.now() + time.minute) return current.accessToken;
-    const refreshed = await this.exchange({ grant_type: 'refresh_token', refresh_token: current.refreshToken }, current);
-    return refreshed.accessToken;
+    return this.store.exclusive(async () => {
+      const saved = this.session(requiredScope, id);
+      if (saved.id !== id) throw new UserError('The authorized EVE character changed. Run the tool again.', { code: 'AUTHORIZATION_CHANGED' });
+      if (saved.exp > Date.now() + time.minute) return saved.accessToken;
+      const refreshed = await this.exchange({ grant_type: 'refresh_token', refresh_token: saved.refreshToken }, saved);
+      return refreshed.accessToken;
+    });
   }
 
   async login({ manual = false, corporation = false, input, output } = {}) {

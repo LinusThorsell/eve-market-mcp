@@ -112,6 +112,7 @@ Use a Secure MCP Tunnel in a personal workspace where you control who can invoke
 | `eve_market_history` | Regional daily trades, rolling volume, median daily price, price trend, and volatility |
 | `eve_character_orders` | Active or historical orders with item names, remaining quantities, and order IDs |
 | `eve_review_order` | Your order versus visible competitors, a valid competitive tick, and an estimated relisting fee |
+| `eve_review_orders` | Paged review with shared books and fees, optional profitability and regional history, and per-order lookup errors |
 | `eve_character_skills` | Active and trained levels, order-slot usage, sales tax, broker rates at neutral standings, and relist discount |
 | `eve_character_assets` | Personal inventory and authorized corporation Market Deliveries by type and location, with reference prices and estimated acquisition cost where available |
 | `eve_value_inventory_item` | After-tax proceeds across eligible visible bids, with quantity coverage and an alternative listing estimate |
@@ -119,13 +120,17 @@ Use a Secure MCP Tunnel in a personal workspace where you control who can invoke
 | `eve_wallet_transactions` | Retained market purchases and sales with transaction IDs, item names, and ESI cursor backfill |
 | `eve_wallet_journal` | Retained fees, tax, escrow, transfers, and other wallet entries |
 | `eve_trading_portfolio` | Cash, active orders and escrow, inventory valuation, period profit, and observed order changes |
+| `eve_trading_positions` | Paged item positions across stock, deliveries, and active orders with a selected station’s quotes |
+| `eve_trading_performance` | Retained gross and net results by UTC day, week, or month, with known-capital efficiency |
 | `eve_scan_market` | Station-trading candidates from one region’s cached order book, ranked with fees, regional history, budget, and current exposure |
+| `eve_market_scan_status` | Local progress and freshness for the last complete regional snapshot |
+| `eve_health` | Local server, cache, database, queue, rate-limit and request timing diagnostics |
 | `eve_trade_profitability` | Fee-adjusted profit, ROI, break-even price, and maximum profitable purchase tick |
 | `eve_list_characters` | Saved characters, authorized scopes, server build, and the selected character’s in-game corporation roles and ESI freshness when authorized |
 | `eve_character_standings` | Raw standings, including NPC broker fee inputs for a selected station where known |
 | `eve_compare_markets` | Quotes and quantities for the same item across hubs |
 | `eve_item_info` | Item attributes, volume, inventory category, and market group from CCP’s Static Data API |
-| `eve_route` | Public stargate route and jump count between two solar systems |
+| `eve_route` | Ordered ESI route with jump count and static system names and security status |
 | `eve_system_activity` | Reported jumps, ship kills, NPC kills, and pod kills for a solar system |
 | `eve_skill_queue` | Training queue for one character or all eligible saved characters |
 
@@ -160,7 +165,7 @@ Ask “How is our EVE trading doing today? Show available ISK, committed capital
 - The running server refreshes retained wallet records and active and historical orders roughly hourly, with shared capture slots across local clients. In corporation mode it also archives personal wallet records for basis reconciliation. Lazy reads sync the relevant record. Set `EVE_TRADE_TRACKING=false` to use tool-driven sync alone.
 - Wallet rows are deduplicated by exact ESI IDs within each personal wallet or corporation division. `eve_wallet_transactions` returns `next_from_id` when an older page may be available. The archive only contains rows ESI returned, so history from before deployment and long gaps between syncs may be incomplete.
 - FIFO uses retained market purchases by item type and includes fees with an explicit transaction link within the funding wallet. The portfolio reports unmatched quantities and includes unlinked charges in the wallet’s period fee totals. An order’s terminal state comes from ESI’s historical orders. Observation time records when the server saw the change, since ESI order history has no terminal timestamp.
-- The scanner loads one region’s order book with the shared ESI cache and request pacing. A cold book can take several minutes. Call the scanner again when it reports `loading_regional_snapshot`. It fetches regional history only for a bounded shortlist and returns `next_candidate_offset` for more candidates. [CCP’s market order rate limit](https://developers.eveonline.com/blog/market-orders-rate-limit-rolls-out-on-february-24-2026)
+- The scanner loads one shared regional job at a time through the background ESI queue. Check `eve_market_scan_status` for page progress, retry times, and the last complete snapshot. The scanner can return a complete older snapshot marked `stale_snapshot` while it refreshes. Continue screening with `next_candidate_offset` when supplied. [CCP’s market order rate limit](https://developers.eveonline.com/blog/market-orders-rate-limit-rolls-out-on-february-24-2026)
 - Scanner quantities and profits are estimates for individual two-sided trades with assumed fills. Use `eve_market_book`, `eve_market_history`, and `eve_trade_profitability` to verify the spread, competition, fee assumptions, and budget before acting. Ranged bids that exceed the route-check budget are reported as unresolved. [CCP’s market order matching rules](https://support.eveonline.com/hc/en-us/articles/203218932-Buy-and-Sell-Orders)
 
 ## Trade with a corporation wallet
@@ -197,11 +202,16 @@ If the character already holds Director, test `GET /corporations/{corporation_id
 
 The corporation portfolio includes personal hangar stock and packaged stock in corporation-wide Market Deliveries when the asset scope is granted. ESI provides no wallet division for delivery items. Delivery coverage and freshness are reported separately, including when a grant or an upstream response is missing. In corporation mode the default FIFO estimate treats the selected division and personal wallet as a shared inventory so purchases in either wallet can fund later sales. Portfolio profit and fees still cover the selected division. Use `include_personal_cost_basis: false` for division-only FIFO. The division’s transaction feed has no field for the member who issued the underlying order. Corp historical orders with an unidentified issuer stay outside the character’s order history. [CCP corporation market deliveries](https://support.eveonline.com/hc/en-us/articles/203280351-Corporation-Orders-and-Market-Deliveries) · [ESI corporation transaction fields](https://docs.rs/eve-esi-client/latest/eve_esi_client/types/struct.CorporationsCorporationIdWalletsDivisionTransactionsGetItem.html)
 
+The portfolio reserves remaining FIFO lots for visible sell listings in listing order before valuing unlisted inventory. It shows gross matched profit, allocated acquisition and sale fees, observed sales taxes, and relist fees separately. Explicit journal associations take precedence. Inferred matches require a unique nearby tax or listing event. Ambiguous charges remain unallocated. Net realized profit is present when the matched sales have sufficient fee and basis evidence. The provisional net after allocated fees and the confidence fields describe incomplete cases. Wallet reconciliation compares balance and journal snapshots and reports their separate event and fetch times.
+
+Bulk order review pages through order IDs before sorting each page by price competitiveness. Follow `next_offset` when filtering or when the upstream work exceeds the time allotted to a batch. For percentage arguments ending in `_percent`, enter `2` for 2%. For ratios such as `min_net_roi`, enter `0.12` for 12%.
+
 ## ESI safeguards
 
 - Every ESI request sends the versioned app name, your contact email, and a pinned compatibility date. The scanner reuses its paced regional snapshot. Individual books and market history requests fetch one item in one region. Inventory ranking uses ESI’s cached public reference prices. [ESI best practices](https://developers.eveonline.com/docs/services/esi/best-practices/) · [Market order rate limit](https://developers.eveonline.com/blog/market-orders-rate-limit-rolls-out-on-february-24-2026)
 - Item and NPC station records use CCP’s Static Data API with a separate cache. The bundled tunnel sends the legacy MCP initialized notification after a successful handshake when the caller omits it. [CCP Static Data API](https://developers.eveonline.com/docs/services/static-data/) · [Tunnel initialization configuration](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/configuration.md#server--mcp)
 - The persistent cache honors `Expires` and revalidates with `If-None-Match` when eligible. Each result includes timestamps. Multi-page reads check `Last-Modified`, page counts, and duplicate IDs before returning a snapshot. [ESI cache guidance](https://developers.eveonline.com/docs/services/esi/best-practices/)
-- Requests are paced and serialized across local clients. The server pauses on low budgets, `420`, `429`, and upstream failures, honoring `Retry-After` and CCP’s error reset. If ESI indicates an access ban, the app pauses upstream requests and directs you to CCP support. [ESI rate limiting](https://developers.eveonline.com/docs/services/esi/rate-limiting/) · [ESI access](https://developers.eveonline.com/docs/services/esi/overview/)
+- Fresh ESI and static-data cache reads skip the network queue. A shared, paced ESI queue prioritizes foreground calls at page boundaries. The server pauses on low budgets, `420`, `429`, and upstream failures, honoring `Retry-After` and CCP’s error reset. If ESI indicates an access ban, the app pauses upstream requests and directs you to CCP support. [ESI rate limiting](https://developers.eveonline.com/docs/services/esi/rate-limiting/) · [ESI access](https://developers.eveonline.com/docs/services/esi/overview/)
+- Tool failures include a machine-readable error code, retry details when available, and a trace ID. `eve_health` reports local handler, cache, queue, database and upstream timings. Compare these with the caller’s elapsed time to assess the MCP tunnel and client overhead.
 
 Run `npm test` for offline tests of the MCP tools, cache, limits, and SSO token handling.

@@ -111,13 +111,13 @@ test('verifies a refreshed EVE token and saves a rotated refresh token before us
   });
   assert.throws(() => sso.session(skillsScope), /run the EVE login command again/);
   assert.throws(() => sso.session(assetsScope), /run the EVE login command again/);
-  assert.equal(await store.exclusive(() => sso.access('123')), token);
-  assert.equal(await store.exclusive(() => sso.access('123')), token);
+  assert.equal(await sso.access('123'), token);
+  assert.equal(await sso.access('123'), token);
   assert.equal(store.get('character').refreshToken, 'rotated-refresh-token');
   assert.equal(tokenRequests, 1);
   store.set('character', { ...store.get('character'), exp: 0 });
-  await assert.rejects(() => store.exclusive(() => sso.access('123')), /Could not verify/);
-  await assert.rejects(() => store.exclusive(() => sso.access('123')), /paused/);
+  await assert.rejects(() => sso.access('123'), /Could not verify/);
+  await assert.rejects(() => sso.access('123'), /paused/);
   assert.equal(tokenRequests, 2);
   const extended = await issue([clientId, 'EVE Online'], characterScopes);
   assert.deepEqual((await sso.verify(extended, characterScopes)).scopes, characterScopes);

@@ -1,4 +1,5 @@
 import { corporationOrdersScope, corporationWalletScope, time, UserError, walletScope } from './config.js';
+import { backgroundRequests } from './esi.js';
 
 export class TradeTracking {
   constructor(wallet, market, store) {
@@ -8,7 +9,7 @@ export class TradeTracking {
   start(delay = 5 * time.minute) {
     setTimeout(async () => {
       try {
-        await this.capture();
+        await backgroundRequests(() => this.capture());
       } catch (error) {
         if (!(error instanceof UserError)) console.error(`Trading history sync failed (${error.name}).`);
       } finally {
@@ -28,7 +29,7 @@ export class TradeTracking {
         try {
           const account = await this.wallet.account({ character_id: saved.id, wallet });
           const key = `private:tracking:${this.wallet.owner(account)}:${saved.id}`;
-          const claimed = await this.store.exclusive(() => {
+          const claimed = this.store.transaction(() => {
             const now = Date.now();
             if ((this.store.get(key) || 0) > now) return false;
             this.store.set(key, now + time.hour, now + time.hour);

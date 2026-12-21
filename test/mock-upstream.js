@@ -19,8 +19,8 @@ const staticRecords = new Map([
   ['typeDogma/34.json', { typeID: 34, dogmaAttributes: [{ attributeID: 4, value: 0.01 }] }],
   ['npcStations/60003760.json', { stationID: 60003760, solarSystemID: 30000142, ownerID: 1000035 }],
   ['npcStations/60008494.json', { stationID: 60008494, solarSystemID: 30002187, ownerID: 1000084 }],
-  ['mapSolarSystems/30000142.json', { solarSystemID: 30000142, constellationID: 20000020, regionID: 10000002 }],
-  ['mapSolarSystems/30002187.json', { solarSystemID: 30002187, constellationID: 20000021, regionID: 10000043 }],
+  ['mapSolarSystems/30000142.json', { solarSystemID: 30000142, name: { en: 'Jita' }, securityStatus: 0.946, constellationID: 20000020, regionID: 10000002 }],
+  ['mapSolarSystems/30002187.json', { solarSystemID: 30002187, name: { en: 'Amarr' }, securityStatus: 1, constellationID: 20000021, regionID: 10000043 }],
   ['npcCorporations/1000035.json', { corporationID: 1000035, factionID: 500001 }],
   ['npcCorporations/1000084.json', { corporationID: 1000084, factionID: 500003 }],
 ]);
@@ -61,9 +61,10 @@ globalThis.fetch = async (url, options) => {
   }
   if (url.pathname === '/route/30000142/30002187') {
     assert.equal(options.method, 'POST');
-    assert.equal(JSON.parse(options.body).preference, 'Shorter');
-    return Response.json([30000142, 30002187]);
+    assert.ok(['Shorter', 'Safer', 'LessSecure'].includes(JSON.parse(options.body).preference));
+    return Response.json({ route: [30000142, 30002187] });
   }
+  if (url.pathname === '/route/30000142/30000001') return Response.json({ error: 'No route found' }, { status: 404 });
   if (url.pathname === '/markets/prices/') return Response.json([{ type_id: 34, average_price: 4.7 }]);
   if (url.pathname.startsWith('/markets/')) {
     assert.equal(options.headers.Authorization, undefined);
@@ -100,7 +101,7 @@ globalThis.fetch = async (url, options) => {
     ]);
   }
   if (url.pathname === '/corporations/90000001/wallets/2/journal/') {
-    return Response.json([{ id: 8001, date: soldAt, ref_type: 'transaction_tax', context_id_type: 'market_transaction_id', context_id: 8000, amount: -4 }]);
+    return Response.json([{ id: 8001, date: soldAt, ref_type: 'transaction_tax', context_id_type: 'market_transaction_id', context_id: 8000, amount: -4, balance: 2600000 }]);
   }
   if (url.pathname === '/corporations/90000001/orders/' || url.pathname === '/corporations/90000001/orders/history/') {
     const mine = { ...otherSell, issued_by: 123, wallet_division: 2 };

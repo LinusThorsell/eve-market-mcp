@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { compatibilityDate, corporationWalletScope, time, walletScope } from '../src/config.js';
 import { Esi } from '../src/esi.js';
+import { Market } from '../src/market.js';
 import { StaticData } from '../src/static-data.js';
 import { State } from '../src/state.js';
 
@@ -230,4 +231,65 @@ test('clearing private data preserves the existing ESI cache expiry without stor
   t.mock.timers.tick(time.minute);
   assert.equal((await read()).data[0].order_id, '1234');
   assert.equal(requests, 2);
+});
+
+test('a cold regional scan yields to interactive reads and refreshes the last complete snapshot in the background', async (t) => {
+  const { state, peer } = fixture(t);
+  const started = Promise.withResolvers();
+  const unblock = Promise.withResolvers();
+  const calls = [];
+  let first = true;
+  const fetcher = async (url) => {
+    const page = Number(url.searchParams.get('page'));
+    calls.push(url.pathname.endsWith('/orders/') && url.pathname.startsWith('/markets/') ? `page ${page}` : url.pathname);
+    if (url.pathname === '/markets/10000002/orders/') {
+      if (first) {
+        first = false;
+        started.resolve();
+        await unblock.promise;
+      }
+      t.mock.timers.tick(time.second);
+      return Response.json([{ order_id: page, type_id: 34 }], { headers: {
+        'X-Pages': '2', 'Last-Modified': new Date(start).toUTCString(),
+      } });
+    }
+    t.mock.timers.tick(time.second);
+    return Response.json(url.pathname.endsWith('/wallet/') ? 42 : []);
+  };
+  const config = { userAgent: contact, clientId: 'test-client' };
+  const sso = { session: () => ({ id: '123', clientId: 'test-client' }), access: () => 'verified-token' };
+  const a = new Esi(config, state, sso, fetcher);
+  const b = new Esi(config, peer, sso, fetcher);
+  const market = new Market(a, sso, null, state);
+  const other = new Market(b, sso, null, peer);
+  const wallet = () => b.read('/characters/123/wallet/', {}, { characterId: '123', requiredScope: walletScope, fallback: time.hour });
+  const staticData = new StaticData(config, peer, async () => Response.json({ typeID: 34 }));
+  await wallet();
+  await other.characterOrders({ id: '123' }, false);
+  await staticData.read('types', 34);
+  const job = market.bulkRegion(10000002);
+  await started.promise;
+  const localStart = performance.now();
+  const [balance, orders, item] = await Promise.all([
+    wallet(), other.characterOrders({ id: '123' }, false), staticData.read('types', 34),
+  ]);
+  assert.ok(performance.now() - localStart < 1_000);
+  assert.equal(balance.body, 42);
+  assert.deepEqual(orders.data, []);
+  assert.equal(item.body.typeID, 34);
+  assert.equal(other.scanStatus(10000002).status, 'collecting');
+  assert.equal(other.regional.start(10000002), null);
+  const interactive = b.read('/markets/prices/', {}, { fallback: time.hour });
+  unblock.resolve();
+  await interactive;
+  assert.equal((await job).data.length, 2);
+  assert.deepEqual(calls.slice(-3), ['page 1', '/markets/prices/', 'page 2']);
+  assert.equal(other.scanStatus(10000002).snapshot_complete, true);
+  assert.equal((await other.bulkRegion(10000002)).data.length, 2);
+  t.mock.timers.tick(6 * time.minute);
+  const previous = await market.bulkRegion(10000002);
+  assert.equal(previous.freshness.stale, true);
+  assert.equal(market.scanStatus(10000002).snapshot_stale, true);
+  await market.regional.jobs.get(10000002);
+  assert.equal(market.scanStatus(10000002).snapshot_stale, false);
 });
