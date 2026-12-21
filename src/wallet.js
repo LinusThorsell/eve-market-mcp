@@ -119,17 +119,33 @@ export class Wallet {
     return input.wallet === 'corporation' || (input.wallet !== 'personal' && (input.wallet_division !== undefined || this.defaultDivision !== undefined));
   }
 
+  async corporationAffiliation(id) {
+    const characterId = Number(id);
+    if (!Number.isSafeInteger(characterId) || characterId <= 0) throw new UserError('Invalid EVE character ID for corporation lookup.');
+    const entry = await this.esi.read('/characters/affiliation', {}, { post: [characterId], fallback: time.hour });
+    const affiliation = Array.isArray(entry.body) ? entry.body.find((row) => row?.character_id === characterId) : null;
+    const corporationId = affiliation?.corporation_id;
+    if (!Number.isSafeInteger(corporationId) || corporationId <= 0) {
+      throw new UserError('ESI did not return a corporation affiliation for this character.');
+    }
+    return {
+      corporation_id: corporationId,
+      is_npc: corporationId >= 1_000_000 && corporationId <= 1_999_999,
+      freshness: this.esi.snapshot(entry, null).freshness,
+    };
+  }
+
   async account(input = {}) {
     const { character_id, wallet_division } = input;
     if (!this.usesCorporation(input)) return this.sso.session(walletScope, character_id);
     const division = wallet_division ?? this.defaultDivision;
     if (!division) throw new UserError('Choose a corporation wallet division from 1 to 7.');
     const character = this.sso.session(corporationWalletScope, character_id);
-    const { body } = await this.esi.read(`/characters/${character.id}/`, {}, { fallback: time.hour });
-    if (!Number.isSafeInteger(body.corporation_id) || body.corporation_id <= 0) {
-      throw new UserError('ESI did not return this character’s corporation ID.');
+    const affiliation = await this.corporationAffiliation(character.id);
+    if (affiliation.is_npc) {
+      throw new UserError(`ESI lists this character in NPC corporation ${affiliation.corporation_id}. Check corporation_affiliation in eve_list_characters for the ID and its freshness.`);
     }
-    return { ...character, corporation_id: body.corporation_id, wallet_division: division };
+    return { ...character, corporation_id: affiliation.corporation_id, wallet_division: division };
   }
 
   async balance(input = {}) {

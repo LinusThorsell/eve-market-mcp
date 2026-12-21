@@ -104,9 +104,12 @@ test('a configured corporation division supplies the default budget with a perso
   const account = { clientId: 'test-app', id: '123', name: 'Trader' };
   const calls = [];
   const esi = {
-    read: async (path, _query, { requiredScope }) => {
+    read: async (path, _query, { requiredScope, post }) => {
       calls.push([path, requiredScope]);
-      if (path === '/characters/123/') return { body: { corporation_id: 90000001 } };
+      if (path === '/characters/affiliation') {
+        assert.deepEqual(post, [123]);
+        return { body: [{ character_id: 123, corporation_id: 90000001 }] };
+      }
       if (path === '/corporations/90000001/wallets/') return { body: [{ division: 1, balance: 10 }, { division: 2, balance: 70 }] };
       return { body: 5 };
     },
@@ -117,8 +120,24 @@ test('a configured corporation division supplies the default budget with a perso
   assert.equal((await wallet.balance({ wallet: 'personal' })).available_isk, 5);
   await assert.rejects(() => wallet.balance({ wallet: 'personal', wallet_division: 2 }), /Choose a corporation wallet/);
   assert.deepEqual(calls, [
-    ['/characters/123/', undefined], ['/corporations/90000001/wallets/', corporationWalletScope], ['/characters/123/wallet/', walletScope],
+    ['/characters/affiliation', undefined], ['/corporations/90000001/wallets/', corporationWalletScope], ['/characters/123/wallet/', walletScope],
   ]);
+});
+
+test('stops before any private wallet request if ESI reports an NPC corporation or a different character', async () => {
+  const character = { clientId: 'test-app', id: '123', name: 'Trader' };
+  let affiliation = { character_id: 123, corporation_id: 1000172 };
+  const esi = {
+    read: async (path) => {
+      assert.equal(path, '/characters/affiliation');
+      return { body: [affiliation] };
+    },
+    snapshot: () => ({ freshness: {} }),
+  };
+  const wallet = new Wallet(esi, { session: () => character }, null, 5);
+  await assert.rejects(() => wallet.balance(), /NPC corporation 1000172/);
+  affiliation = { character_id: 456, corporation_id: 90000001 };
+  await assert.rejects(() => wallet.balance(), /did not return a corporation affiliation/);
 });
 
 test('keeps saved characters isolated and paces background capture across processes', async (t) => {

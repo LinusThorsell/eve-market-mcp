@@ -42,7 +42,12 @@ globalThis.fetch = async (url, options) => {
   if (url.pathname === '/universe/constellations/20000021/') return Response.json({ region_id: 10000043 });
   if (url.pathname === '/universe/system_jumps/') return Response.json([{ system_id: 30000142, ship_jumps: 1200 }]);
   if (url.pathname === '/universe/system_kills/') return Response.json([{ system_id: 30000142, ship_kills: 6, pod_kills: 2 }]);
-  if (url.pathname === '/characters/123/') return Response.json({ corporation_id: 90000001 });
+  if (url.pathname === '/characters/affiliation') {
+    assert.equal(options.method, 'POST');
+    assert.equal(options.headers.Authorization, undefined);
+    assert.deepEqual(JSON.parse(options.body), [123]);
+    return Response.json([{ character_id: 123, corporation_id: 90000001 }]);
+  }
   if (url.pathname === '/route/30000142/30002187') {
     assert.equal(options.method, 'POST');
     assert.equal(JSON.parse(options.body).preference, 'Shorter');

@@ -22,6 +22,8 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     id: '789', name: 'Refused Pilot', clientId, scopes: [corporationRolesScope],
     accessToken: 'simulated-esi-token', exp: Date.now() + time.hour,
   });
+  const cachedProfile = { body: { corporation_id: 1000172 }, expires: Date.now() + time.day };
+  state.set(`public:${compatibilityDate}:/characters/123/`, cachedProfile, cachedProfile.expires);
   state.close();
   t.after(() => rmSync(directory, { recursive: true, force: true }));
 
@@ -163,6 +165,9 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   const defaultListing = resultAt(18);
   const activeCharacter = defaultListing.characters.find(({ id }) => id === '123');
   assert.equal(activeCharacter.active, true);
+  assert.equal(activeCharacter.corporation_affiliation.corporation_id, 90000001);
+  assert.equal(activeCharacter.corporation_affiliation.is_npc, false);
+  assert.ok(Number.isFinite(Date.parse(activeCharacter.corporation_affiliation.freshness.fetched_at)));
   assert.deepEqual(defaultListing.server, { version, revision: 'test-revision', esi_compatibility_date: compatibilityDate });
   assert.equal(resultAt(19).station_inputs.faction_id, 500001);
   assert.equal(resultAt(20).markets.length, 2);
@@ -177,6 +182,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(resultAt(26).books[0].type_id, 34);
   assert.equal(resultAt(27).available_isk, 2500000);
   assert.equal(resultAt(27).wallet.division, 2);
+  assert.equal(resultAt(27).wallet.corporation_id, activeCharacter.corporation_affiliation.corporation_id);
   assert.deepEqual(resultAt(28).transactions.map((entry) => entry.transaction_id), ['7000']);
   const corporate = resultAt(29);
   assert.equal(corporate.wallet.mode, 'corporation');

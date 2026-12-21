@@ -129,6 +129,13 @@ export class Character {
     } catch (error) {
       if (!(error instanceof UserError)) throw error;
       selected.corporation_roles = { data: null, freshness: null, error: error.message };
+      return result;
+    }
+    try {
+      selected.corporation_affiliation = await this.wallet.corporationAffiliation(selected.id);
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      selected.corporation_affiliation = { corporation_id: null, is_npc: null, freshness: null, error: error.message };
     }
     return result;
   }
