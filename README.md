@@ -19,7 +19,7 @@ In [My Applications](https://developers.eveonline.com/applications), choose **Au
 Build the image on your Docker host from this directory. The image includes OpenAI’s Secure MCP Tunnel client for Linux `amd64` and `arm64`. [OpenAI’s tunnel container image](https://github.com/openai/tunnel-client/pkgs/container/tunnel-client)
 
 ```sh
-docker build -t eve-market-mcp .
+docker build --build-arg EVE_MCP_REVISION="$(git describe --always --dirty --abbrev=12)" -t eve-market-mcp .
 ```
 
 For a new deployment, create the runtime configuration file with owner-only permissions.
@@ -111,7 +111,7 @@ Use a Secure MCP Tunnel in a personal workspace where you control who can invoke
 | `eve_trading_portfolio` | Cash, active orders and escrow, inventory valuation, period profit, and observed order changes |
 | `eve_scan_market` | Station-trading candidates from one region’s cached order book, ranked with fees, regional history, budget, and current exposure |
 | `eve_trade_profitability` | Fee-adjusted profit, ROI, break-even price, and maximum profitable purchase tick |
-| `eve_list_characters` | Saved characters and their authorized scopes, with optional in-game corporation roles and ESI freshness for one character |
+| `eve_list_characters` | Saved characters, authorized scopes, server build, and the selected character’s in-game corporation roles and ESI freshness when authorized |
 | `eve_character_standings` | Raw standings, including NPC broker fee inputs for a selected station where known |
 | `eve_compare_markets` | Quotes and quantities for the same item across hubs |
 | `eve_item_info` | Item attributes, volume, inventory category, and market group |
@@ -159,7 +159,20 @@ For a character who withdraws purchased items into their own hangar and places o
 
 Add `esi-wallet.read_corporation_wallets.v1`, `esi-markets.read_corporation_orders.v1` and `esi-characters.read_corporation_roles.v1` in the EVE developer portal. The character needs a role that can read the wallet division, typically Accountant or Junior Accountant, and a role that can read corporation orders, typically Accountant or Trader. After rebuilding and recreating the Docker container with its existing volume, run `docker exec -it eve-market-mcp eve-market login` again. The standard login requests the corporation scopes automatically when a default division is configured. To enable corporation calls without setting a default division, pass `--corporation` to the login command and supply `wallet_division` on each corporation wallet call. [ESI wallet API](https://hiherto-elements.github.io/es-next-modules/esi/file/esi/Wallet.js.html) · [ESI corporation order roles](https://github.com/puffingprie/eve-esi-python/blob/main/docs/MarketApi.md)
 
-For a corporation balance `403`, call `eve_list_characters` with `{"include_corporation_roles":true}`. It reads the default character’s ESI role data and reports its freshness. Pass `character_id` to look up another saved character. A call with no arguments reads the saved character and scope list from local storage. [ESI character roles](https://developers.eveonline.com/api-explorer#/operations/GetCharactersCharacterIdRoles)
+For a corporation balance `403`, call `eve_list_characters`. It reads the default character’s ESI role data when the character has authorized that scope. Pass `character_id` to look up another saved character. Pass `include_corporation_roles: true` to request roles and get an explicit diagnostic if the scope is missing, or `false` for a local-only list. The accepted alias is `include_roles`. Responses include the server version and the Git revision when supplied at build time. ESI freshness is attached to the role data. A failed lookup attaches the error to the selected character. [ESI character roles](https://developers.eveonline.com/api-explorer#/operations/GetCharactersCharacterIdRoles)
+
+To compare what Docker is serving with what ChatGPT sees, run the MCP handshake, discovery and character lookup directly against the running container from the Docker host. This starts the same stdio command the tunnel uses and shares the existing ESI cache.
+
+```sh
+docker exec -i -e EVE_TRADE_TRACKING=false eve-market-mcp eve-market stdio <<'RPC'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"eve-diagnostics","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"eve_list_characters","arguments":{"include_corporation_roles":true}}}
+RPC
+```
+
+Compare `serverInfo.version`, the tool description and input schema, and the role lookup’s `server` and `corporation_roles` fields with the results from ChatGPT. If Docker reports the old version, check which image the container was created from. If Docker reports the new build and ChatGPT still shows the old description, verify that the ChatGPT connection uses this container’s tunnel and refresh discovery.
 
 If the character already holds Director, test `GET /corporations/{corporation_id}/wallets/` in CCP’s API Explorer with the same character and the `esi-wallet.read_corporation_wallets.v1` scope. The balance endpoint authorizes the list of divisions before the server selects one. The server shows CCP’s specific refusal reason when available and caches a refusal for 15 minutes. [CCP’s corporation roles](https://support.eveonline.com/hc/en-us/articles/203217712-Roles-Listing) · [ESI API Explorer](https://developers.eveonline.com/api-explorer#/operations/GetCorporationsCorporationIdWallets)
 

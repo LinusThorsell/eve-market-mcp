@@ -142,8 +142,9 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
       buy_broker_percent: input.buy_broker_percent ?? fees?.broker_percent ?? 0, sell_broker_percent: input.sell_broker_percent ?? fees?.broker_percent ?? 0 };
     return { ...profitability(assumptions), assumptions, skills_freshness: fees?.freshness ?? null };
   });
-  addTool(server, 'eve_list_characters', 'List saved characters, their OAuth scopes and the default corporation wallet division. Optionally read the selected character’s in-game corporation roles from ESI with freshness timestamps.', {
-    include_corporation_roles: z.boolean().optional().describe('Read in-game corporation roles for one saved character. Defaults to false.'),
+  addTool(server, 'eve_list_characters', 'List saved characters, their OAuth scopes, the default corporation wallet division and the server build. Read in-game corporation roles and ESI freshness for the selected character when authorized.', {
+    include_corporation_roles: z.boolean().optional().describe('Fetch in-game corporation roles. Defaults to true if the selected character granted the scope. Set false for a local-only list.'),
+    include_roles: z.boolean().optional().describe('Alias for include_corporation_roles.'),
     character_id: characterId.describe('Saved character ID for the corporation role lookup. Defaults to the last character authorized.'),
   }, (input) => character.list(input));
   addTool(server, 'eve_character_standings', 'Read raw character standings and optionally resolve the NPC corporation and faction inputs for a market station.', {

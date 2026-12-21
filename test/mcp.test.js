@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { characterScopes, corporationScopes, corporationWalletScope, time } from '../src/config.js';
+import { characterScopes, compatibilityDate, corporationRolesScope, corporationScopes, corporationWalletScope, time, version } from '../src/config.js';
 import { State } from '../src/state.js';
 
 test('discovers and invokes all tools over the real stdio MCP transport', (t) => {
@@ -18,6 +18,10 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     scopes: [...characterScopes, ...corporationScopes],
   });
   state.set(`auth:${clientId}:456`, { id: '456', name: 'Other Pilot', clientId, scopes: [corporationWalletScope] });
+  state.set(`auth:${clientId}:789`, {
+    id: '789', name: 'Refused Pilot', clientId, scopes: [corporationRolesScope],
+    accessToken: 'simulated-esi-token', exp: Date.now() + time.hour,
+  });
   state.close();
   t.after(() => rmSync(directory, { recursive: true, force: true }));
 
@@ -57,6 +61,9 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     tool('eve_character_orders', { wallet_division: 2 }),
     tool('eve_list_characters', { include_corporation_roles: true }),
     tool('eve_list_characters', { include_corporation_roles: true, character_id: 456 }),
+    tool('eve_list_characters', { include_roles: true }),
+    tool('eve_list_characters', { include_corporation_roles: false }),
+    tool('eve_list_characters', { character_id: 789 }),
   ];
   const input = join(directory, 'rpc.in');
   const output = join(directory, 'rpc.out');
@@ -72,7 +79,8 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
       '--import', fileURLToPath(new URL('./mock-upstream.js', import.meta.url)),
       fileURLToPath(new URL('../src/index.js', import.meta.url)),
     ], {
-      env: { ...process.env, EVE_ESI_CONTACT: 'test@example.org', EVE_STATE_DIR: directory, EVE_CLIENT_ID: clientId, EVE_CORPORATION_WALLET_DIVISION: '' },
+      env: { ...process.env, EVE_ESI_CONTACT: 'test@example.org', EVE_STATE_DIR: directory, EVE_CLIENT_ID: clientId,
+        EVE_CORPORATION_WALLET_DIVISION: '', EVE_MCP_REVISION: 'test-revision' },
       stdio: [stdin, stdout, 'inherit'], timeout: 30_000,
     });
     assert.ifError(child.error);
@@ -87,14 +95,20 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     return [reply.id, reply];
   }));
   assert.equal(replies.get(0)?.result?.serverInfo?.name, 'eve-market-mcp');
+  assert.equal(replies.get(0)?.result?.serverInfo?.version, version);
   const { tools } = replies.get(2).result;
   assert.equal(tools.length, 21);
   assert.ok(tools.every(({ annotations }) => annotations.readOnlyHint));
+  const characterTool = tools.find(({ name }) => name === 'eve_list_characters');
+  assert.match(characterTool.description, /in-game corporation roles/);
+  assert.equal(characterTool.inputSchema.properties.include_corporation_roles.type, 'boolean');
+  assert.equal(characterTool.inputSchema.properties.include_roles.type, 'boolean');
 
   function resultAt(id) {
     const { result } = replies.get(id);
     assert.equal(result.isError, undefined, result.content[0]?.text);
     assert.doesNotMatch(JSON.stringify(result), /simulated-(?:esi|refresh)-token/);
+    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
     return result.structuredContent;
   }
 
@@ -146,9 +160,10 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(portfolio.inventory.positions[0].unrealized_on_matched_units_isk, 170);
   assert.equal(portfolio.order_changes.terminal_state_counts.cancelled, 1);
   assert.equal(resultAt(17).net_profit_isk, 8600);
-  const savedCharacters = resultAt(18).characters;
-  assert.equal(savedCharacters.find(({ id }) => id === '123').active, true);
-  assert.ok(savedCharacters.every(({ corporation_roles }) => corporation_roles === undefined));
+  const defaultListing = resultAt(18);
+  const activeCharacter = defaultListing.characters.find(({ id }) => id === '123');
+  assert.equal(activeCharacter.active, true);
+  assert.deepEqual(defaultListing.server, { version, revision: 'test-revision', esi_compatibility_date: compatibilityDate });
   assert.equal(resultAt(19).station_inputs.faction_id, 500001);
   assert.equal(resultAt(20).markets.length, 2);
   assert.equal(resultAt(21).category_name, 'Material');
@@ -176,11 +191,18 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.deepEqual(roles.data, { roles: ['Director'], roles_at_hq: ['Account_Take_5'] });
   assert.ok(Number.isFinite(Date.parse(roles.freshness.fetched_at)));
   assert.ok(Date.parse(roles.freshness.expires_at) > Date.parse(roles.freshness.fetched_at));
+  assert.deepEqual(activeCharacter.corporation_roles, roles);
   const missingRoles = resultAt(32).characters.find(({ id }) => id === '456');
   assert.deepEqual(missingRoles.scopes, [corporationWalletScope]);
   assert.equal(missingRoles.corporation_roles.data, null);
   assert.equal(missingRoles.corporation_roles.freshness, null);
   assert.match(missingRoles.corporation_roles.error, /esi-characters\.read_corporation_roles\.v1/);
+  assert.deepEqual(resultAt(33).characters.find(({ id }) => id === '123').corporation_roles, roles);
+  assert.ok(resultAt(34).characters.every(({ corporation_roles }) => corporation_roles === undefined));
+  const refusal = resultAt(35).characters.find(({ id }) => id === '789').corporation_roles;
+  assert.equal(refusal.data, null);
+  assert.equal(refusal.freshness, null);
+  assert.match(refusal.error, /ESI returned HTTP 403/);
 
   const reopened = new State(directory);
   try {

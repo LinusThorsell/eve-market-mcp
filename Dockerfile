@@ -17,7 +17,8 @@ COPY src ./src
 
 # Populate a child directory so Docker copies its ownership into a new volume.
 RUN install -d -m 0700 -o node -g node /var/lib/eve-market/state
-ENV EVE_STATE_DIR=/var/lib/eve-market/state
+ARG EVE_MCP_REVISION
+ENV EVE_STATE_DIR=/var/lib/eve-market/state EVE_MCP_REVISION=${EVE_MCP_REVISION}
 VOLUME ["/var/lib/eve-market"]
 USER node
 

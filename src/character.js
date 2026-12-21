@@ -1,4 +1,4 @@
-import { assetsScope, corporationRolesScope, queueScope, skillsScope, standingsScope, time, UserError } from './config.js';
+import { assetsScope, compatibilityDate, corporationRolesScope, queueScope, skillsScope, standingsScope, time, UserError, version } from './config.js';
 import { inventoryBasis, reconcile, walletLabel } from './wallet.js';
 
 const tradeSkills = new Map([
@@ -109,12 +109,16 @@ export class Character {
     this.wallet = wallet;
   }
 
-  async list({ character_id, include_corporation_roles = false }) {
+  async list({ character_id, include_corporation_roles, include_roles }) {
     const characters = this.sso.characters();
-    const result = { characters, default_corporation_wallet_division: this.wallet.defaultDivision ?? null };
-    if (!include_corporation_roles) return result;
-
+    const result = {
+      characters,
+      default_corporation_wallet_division: this.wallet.defaultDivision ?? null,
+      server: { version, revision: process.env.EVE_MCP_REVISION || null, esi_compatibility_date: compatibilityDate },
+    };
     const selected = characters.find(({ id, active }) => character_id ? id === character_id : active);
+    const includeRoles = include_corporation_roles ?? include_roles ?? selected?.scopes.includes(corporationRolesScope);
+    if (!includeRoles) return result;
     if (!selected) throw new UserError('No saved EVE character matches this request. Run EVE login or select a saved character ID.');
     try {
       const { id } = this.sso.session(corporationRolesScope, selected.id);
