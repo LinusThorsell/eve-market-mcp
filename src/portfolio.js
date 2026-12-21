@@ -8,6 +8,18 @@ const earliest = (rows) => rows.reduce((first, row) => !first || row.date < firs
 const latest = (rows) => rows.reduce((last, row) => !last || row.date > last ? row.date : last, null);
 const marketValue = (rows) => isk(rows.reduce((total, row) => total + row.price * row.volume_remain, 0));
 
+async function reviewPage(rows, review) {
+  const started = performance.now();
+  const results = [];
+  let examined = 0;
+  while (examined < rows.length && performance.now() - started < 8_000) {
+    const batch = rows.slice(examined, examined + 4);
+    results.push(...await Promise.all(batch.map(review)));
+    examined += batch.length;
+  }
+  return { examined, results: results.filter(Boolean) };
+}
+
 export function walletReconciliation(balance, recorded, transactionSync, journalFreshness) {
   const journal = [...recorded.journal].sort(oldestFirst);
   const latestBalance = journal.findLast((entry) => Number.isFinite(entry.balance));
@@ -156,14 +168,17 @@ export class Portfolio {
 
   async quoteContext(account, orders, location_id) {
     const context = { tax: null, broker: null, books: new Map(), routes: new Map() };
-    try {
-      context.own = await this.market.ownOrderIds(account, orders);
-      const fee = await this.character.fees({ character_id: account.id, location_id });
-      context.tax = fee.sales_tax_percent;
-      context.broker = fee.broker_percent;
-    } catch (error) {
-      if (!(error instanceof UserError)) throw error;
-      context.error = error.message;
+    const [own, fees] = await Promise.allSettled([this.market.ownOrderIds(account, orders),
+      this.character.fees({ character_id: account.id, location_id })]);
+    if (own.status === 'fulfilled') context.own = own.value;
+    for (const result of [own, fees]) {
+      if (result.status === 'fulfilled') continue;
+      if (!(result.reason instanceof UserError)) throw result.reason;
+      context.error ??= result.reason.message;
+    }
+    if (!context.error) {
+      context.tax = fees.value.sales_tax_percent;
+      context.broker = fees.value.broker_percent;
     }
     return context;
   }
@@ -175,9 +190,9 @@ export class Portfolio {
     const own = await this.market.characterOrders(account, false);
     const active = own.data.filter((row) => account.corporation_id || row.is_corporation !== true)
       .sort((a, b) => String(a.order_id).length - String(b.order_id).length || String(a.order_id).localeCompare(String(b.order_id)));
-    const ids = await this.market.ownOrderIds(account, own.data);
     const page = active.slice(offset, offset + limit);
-    const names = await this.universe.itemNames(page.map(({ type_id }) => type_id));
+    const [ids, names] = await Promise.all([this.market.ownOrderIds(account, own.data),
+      this.universe.itemNames(page.map(({ type_id }) => type_id))]);
     const context = { own, ids, names, books: new Map(), routes: new Map(), profitability: include_profitability };
     const fees = new Map();
     const histories = new Map();
@@ -187,22 +202,16 @@ export class Portfolio {
     };
     const basis = include_profitability && (account.corporation_id || account.scopes?.includes(walletScope))
       ? this.ledger(account, sinceDate(), active, true).byOrder : new Map();
-    const started = performance.now();
-    const results = [];
-    let examined = 0;
-    for (const order of page) {
-      if (examined > 0 && performance.now() - started >= 8_000) break;
-      examined += 1;
+    const { examined, results } = await reviewPage(page, async (order) => {
       let review;
       try {
         review = await this.market.review(order.order_id, account, getFees, context);
       } catch (error) {
         if (!(error instanceof UserError)) throw error;
-        results.push({ order: { ...order, item_name: names.names.get(order.type_id) ?? null },
-          error_code: error.code, error: error.message, retry_at: error.retryAt ? new Date(error.retryAt).toISOString() : null });
-        continue;
+        return { order: { ...order, item_name: names.names.get(order.type_id) ?? null },
+          error_code: error.code, error: error.message, retry_at: error.retryAt ? new Date(error.retryAt).toISOString() : null };
       }
-      if (only_noncompetitive && review.price_competitive === true) continue;
+      if (only_noncompetitive && review.price_competitive === true) return null;
       if (include_profitability && review.fee_inputs) {
         const { sales_tax_percent: tax, broker_percent: broker } = review.fee_inputs;
         const next = review.recommended_reprice_isk;
@@ -233,8 +242,8 @@ export class Portfolio {
           review.market_history = { error_code: error.code, error: error.message };
         }
       }
-      results.push(review);
-    }
+      return review;
+    });
     results.sort((a, b) => Number(b.price_competitive === false) - Number(a.price_competitive === false)
       || (b.units_on_better_priced_orders ?? 0) - (a.units_on_better_priced_orders ?? 0) || String(a.order.order_id).localeCompare(String(b.order.order_id)));
     return { character: { id: account.id, name: account.name }, wallet: walletLabel(account), freshness: own.freshness,
@@ -247,11 +256,11 @@ export class Portfolio {
   async positions({ station = 'Jita', limit = 10, offset = 0, include_market_history = true, ...input }) {
     const account = await this.wallet.account(input);
     this.wallet.sso.session(assetsScope, account.id);
-    const venue = await this.universe.station(station);
-    const balance = await this.wallet.accountBalance(account);
-    const own = await this.market.characterOrders(account, false);
+    const [venue, balance, own, assets] = await Promise.all([
+      this.universe.station(station), this.wallet.accountBalance(account),
+      this.market.characterOrders(account, false), this.character.fetchTradingAssets(account),
+    ]);
     const orders = own.data.filter((row) => account.corporation_id || row.is_corporation !== true);
-    const assets = await this.character.fetchTradingAssets(account);
     const ledger = this.ledger(account, '1970-01-01T00:00:00Z', orders, true);
     const totals = new Map();
     const position = (type) => {
@@ -287,28 +296,24 @@ export class Portfolio {
     for (const product of ledger.fifo.products) position(product.type_id).realized_to_date = product;
     const sorted = [...totals.values()].sort((a, b) => a.type_id - b.type_id);
     const page = sorted.slice(offset, offset + limit);
-    const names = await this.universe.itemNames(page.map(({ type_id }) => type_id));
-    const quote = await this.quoteContext(account, orders, venue.location_id);
-    const positions = [];
-    const start = performance.now();
-    for (const row of page) {
-      if (positions.length && performance.now() - start >= 8_000) break;
+    const [names, quote] = await Promise.all([this.universe.itemNames(page.map(({ type_id }) => type_id)),
+      this.quoteContext(account, orders, venue.location_id)]);
+    const { results: positions } = await reviewPage(page, async (row) => {
       const holdings = row.available_inventory + row.awaiting_collection;
       const stock = inventoryBasis(ledger.rest.get(row.type_id), holdings);
       const listed = row.active_sell_quantity;
       const knownCost = (stock.fifo_cost_isk ?? 0) + row.listed_basis_known_isk;
       const unknownQuantity = stock.unknown_basis_quantity + listed - row.listed_basis_matched_quantity;
-      const depth = await this.marketDepth({ ...venue, type_id: row.type_id, quantity: row.at_station_quantity || 1 }, quote);
-      let history = null;
-      if (include_market_history) {
-        try {
-          const stats = await this.market.history({ type_id: row.type_id, region_id: venue.region_id });
-          history = { average_daily_regional_volume: stats.average_daily_regional_volume, days_requested: stats.days_requested, freshness: stats.freshness };
-        } catch (error) {
+      const historyLookup = include_market_history ? this.market.history({ type_id: row.type_id, region_id: venue.region_id })
+        .then((stats) => ({ average_daily_regional_volume: stats.average_daily_regional_volume,
+          days_requested: stats.days_requested, freshness: stats.freshness }))
+        .catch((error) => {
           if (!(error instanceof UserError)) throw error;
-          history = { error_code: error.code, error: error.message };
-        }
-      }
+          return { error_code: error.code, error: error.message };
+        }) : null;
+      const [depth, history] = await Promise.all([
+        this.marketDepth({ ...venue, type_id: row.type_id, quantity: row.at_station_quantity || 1 }, quote), historyLookup,
+      ]);
       const listing = listed && quote.tax != null ? listingEstimate(row.gross_asking_value_isk / listed, listed, {
         fifo_matched_quantity: row.listed_basis_matched_quantity, fifo_cost_isk: row.listed_basis_known_isk,
         historical_listing_fees_remaining_isk: row.known_historical_listing_fees_isk,
@@ -325,7 +330,7 @@ export class Portfolio {
           buy_mode: 'immediate', sell_mode: 'listing', sales_tax_percent: quote.tax, sell_broker_percent: quote.broker,
         }).minimum_break_even_sell_tick_isk : null;
       }
-      positions.push({ ...row, item_name: names.names.get(row.type_id) ?? null,
+      return { ...row, item_name: names.names.get(row.type_id) ?? null,
         known_escrow_isk: isk(row.known_escrow_isk), gross_asking_value_isk: isk(row.gross_asking_value_isk),
         known_committed_isk: isk(knownCost + row.known_escrow_isk),
         total_isk_committed: unknownQuantity || row.missing_escrow_orders || assets.corporation_deliveries?.status === 'unavailable'
@@ -333,10 +338,12 @@ export class Portfolio {
         inventory_cost_basis: stock, listed_cost_basis_isk: row.listed_basis_matched_quantity ? isk(row.listed_basis_known_isk) : null,
         cost_basis_confidence: unknownQuantity ? stock.fifo_matched_quantity || row.listed_basis_matched_quantity ? 'partial' : 'unknown' : 'estimated',
         listing, stock_at_reference_ask: stockEstimate, market: { ...depth, immediate_liquidation: row.at_station_quantity ? depth.immediate_liquidation ?? null : null },
-        market_history: history, average_holding_seconds: row.realized_to_date?.average_holding_seconds ?? null });
-    }
+        market_history: history, average_holding_seconds: row.realized_to_date?.average_holding_seconds ?? null };
+    });
     return { character: { id: account.id, name: account.name }, wallet: walletLabel(account), available_cash_isk: balance.available_isk,
       venue, positions, total_positions: sorted.length, next_offset: offset + positions.length < sorted.length ? offset + positions.length : null,
+      partial: positions.length < page.length || positions.some((row) => row.market.status === 'unavailable' || row.market_history?.error),
+      name_lookup_error: names.error,
       corporation_deliveries: assets.corporation_deliveries,
       attribution: { available_stock: 'Character personal hangar', awaiting_collection: 'Corporation-wide Market Deliveries',
         cost_basis: ledger.personal ? 'Estimated shared FIFO across the selected division and personal wallet' : 'Retained transactions in the selected wallet' },
@@ -348,9 +355,9 @@ export class Portfolio {
     const account = await this.wallet.account(input);
     const days = Number(period.slice(0, -1));
     const from = sinceDate(undefined, days);
-    const sync = await this.wallet.syncTransactions(account, undefined, history_pages);
-    const journalFreshness = await this.wallet.syncJournal(account);
-    const personal = await this.syncPersonal(account, true);
+    const [sync, journalFreshness, personal] = await Promise.all([
+      this.wallet.syncTransactions(account, undefined, history_pages), this.wallet.syncJournal(account), this.syncPersonal(account, true),
+    ]);
     const { recorded, fifo } = this.ledger(account, from, [], true);
     const buckets = new Map();
     const bucket = (date) => {

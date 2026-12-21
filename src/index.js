@@ -37,8 +37,7 @@ const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint
 const metrics = new Metrics();
 
 function addTool(server, name, description, inputSchema, handle) {
-  server.registerTool(name, { description, inputSchema, annotations }, async (input) => {
-    const started = performance.now();
+  server.registerTool(name, { description, inputSchema, annotations }, (input) => metrics.measureTool(name, async () => {
     try {
       const data = await handle(input);
       const serializationStarted = performance.now();
@@ -56,10 +55,8 @@ function addTool(server, name, description, inputSchema, handle) {
         retry_at: error.retryAt ? new Date(error.retryAt).toISOString() : null, trace_id: traceId,
         additional_context: error instanceof UserError ? error.context ?? {} : {},
       } };
-    } finally {
-      metrics.record('tool_handler', started);
     }
-  });
+  }));
 }
 
 function createServer({ market, character, wallet, portfolio, scanner, universe, sso, esi, store }) {
@@ -170,11 +167,14 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
     const guard = store.get('guard:esi');
     return { version, revision: process.env.EVE_MCP_REVISION || null, esi_compatibility_date: compatibilityDate,
       uptime_seconds: Math.floor(process.uptime()), database_status: store.db.prepare('SELECT 1').get() ? 'reachable' : 'unavailable',
+      database_modes: store.databaseModes(),
       static_data_source: 'CCP Static Data /tranquility/latest/', static_data_release: universe.staticData.release ?? null,
       authenticated_character_count: sso.characters().filter((saved) => !saved.reauthorization_required).length,
       queues: store.queueLengths(Date.now()), regional_jobs: store.regionalJobIds().map((id) => market.scanStatus(id)),
       esi_rate_limit: esi.lastLimits ?? null,
+      esi_rate_limit_buckets: Object.fromEntries(esi.rateBuckets),
       esi_guard: { blocked: guard?.until === null || guard?.until > Date.now(), retry_at: guard?.until > Date.now() ? new Date(guard.until).toISOString() : null },
+      latency_scope: 'Server handlers exclude the tunnel and client round trip. Cold calls encountered an ESI or static-data cache miss.',
       ...metrics.report() };
   });
   addTool(server, 'eve_trade_profitability', 'Calculate net ISK, ROI, break-even sell price and maximum break-even purchase price. Explicit rates work without an EVE login.', {

@@ -111,7 +111,8 @@ export class Wallet {
         break;
       }
       const entries = result.data.map((trade) => [String(trade.transaction_id), trade]);
-      const overlap = this.store.transaction(() => {
+      this.sso.session(options.requiredScope, character.id);
+      const overlap = this.store.hasAllHistory(owner, 'transaction', entries) || this.store.transaction(() => {
         this.sso.session(options.requiredScope, character.id);
         const alreadyRetained = entries.some(([id]) => this.store.hasHistory(owner, 'transaction', id));
         this.store.retain(owner, 'transaction', entries);
@@ -134,9 +135,12 @@ export class Wallet {
   async syncJournal(character) {
     const options = this.options(character, time.hour);
     const result = await this.esi.array(this.activityPath(character, 'journal'), {}, { ...options, paginated: true, idField: 'id', maxPages: 40 });
-    this.store.transaction(() => {
+    const owner = this.owner(character);
+    const entries = result.data.map((entry) => [String(entry.id), { ...entry, id: String(entry.id) }]);
+    this.sso.session(options.requiredScope, character.id);
+    if (!this.store.hasAllHistory(owner, 'journal', entries)) this.store.transaction(() => {
       this.sso.session(options.requiredScope, character.id);
-      this.store.retain(this.owner(character), 'journal', result.data.map((entry) => [String(entry.id), { ...entry, id: String(entry.id) }]));
+      this.store.retain(owner, 'journal', entries);
     });
     return result.freshness;
   }

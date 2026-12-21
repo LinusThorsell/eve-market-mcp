@@ -1,8 +1,35 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 export class Metrics {
   constructor() {
     this.samples = new Map();
     this.errors = new Map();
+    this.counters = new Map();
+    this.tool = new AsyncLocalStorage();
     this.cache = { esi: { hits: 0, misses: 0 }, static: { hits: 0, misses: 0 } };
+  }
+
+  count(event) {
+    this.counters.set(event, (this.counters.get(event) ?? 0) + 1);
+  }
+
+  dependencyMiss() {
+    const tool = this.tool.getStore();
+    if (tool) tool.cold = true;
+  }
+
+  measureTool(name, work) {
+    const started = performance.now();
+    const tool = { cold: false };
+    return this.tool.run(tool, async () => {
+      try {
+        return await work();
+      } finally {
+        this.record('tool_handler', started);
+        this.record(tool.cold ? 'tool_handler_cold' : 'tool_handler_warm', started);
+        this.record(`tool:${name}`, started);
+      }
+    });
   }
 
   record(stage, started) {
@@ -19,6 +46,7 @@ export class Metrics {
 
   report() {
     return {
+      counters: Object.fromEntries(this.counters),
       cache: Object.fromEntries(Object.entries(this.cache).map(([source, { hits, misses }]) =>
         [source, { hits, misses, hit_rate: hits + misses ? hits / (hits + misses) : null }])),
       latency_ms: Object.fromEntries([...this.samples].map(([stage, values]) => {

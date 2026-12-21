@@ -2,6 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { compatibilityDate, corporationAssetsScope, corporationOrdersScope, corporationWalletScope, time, UserError } from './config.js';
 import { retryDelay } from './sso.js';
+import { esiStartInterval } from './state.js';
 
 const origin = 'https://esi.evetech.net';
 const maxPages = 20;
@@ -56,12 +57,16 @@ export class Esi {
     this.sso = sso;
     this.fetcher = fetcher;
     this.metrics = metrics;
+    this.inflight = new Map();
+    this.rateBuckets = new Map();
   }
 
   pause(until, reason) {
-    const saved = this.store.get('guard:esi');
-    if (saved && (saved.until === null || (until !== null && saved.until > until))) return;
-    this.store.set('guard:esi', { until, reason }, until || 0);
+    this.store.transaction(() => {
+      const saved = this.store.get('guard:esi');
+      if (saved && (saved.until === null || (until !== null && saved.until >= until))) return;
+      this.store.set('guard:esi', { until, reason }, until || 0);
+    });
   }
 
   checkAccess(allowCached = false) {
@@ -83,18 +88,24 @@ export class Esi {
     const window = bucket ? Number(bucket[2]) * time[bucket[3].toLowerCase() === 'm' ? 'minute' : 'hour'] : 15 * time.minute;
     const retry = (fallback) => retryDelay(headers.get('Retry-After'), now, fallback);
     this.lastLimits = { status: response.status, error_budget_remaining: errors, bucket_remaining: remaining,
-      bucket_limit: bucket ? Number(bucket[1]) : null, observed_at: new Date(now).toISOString() };
+      bucket_limit: bucket ? Number(bucket[1]) : null, bucket_group: headers.get('X-Ratelimit-Group'),
+      tokens_used: integerHeader(headers, 'X-Ratelimit-Used'), observed_at: new Date(now).toISOString() };
+    if (this.lastLimits.bucket_group && remaining !== null) this.rateBuckets.set(this.lastLimits.bucket_group, this.lastLimits);
 
-    if (response.status === 420 || (errors !== null && errors <= 10)) {
+    if (response.status === 420 || (errors !== null && errors <= 16)) {
+      this.metrics?.count('esi_error_budget_backoff');
       const delay = Math.max((errorReset ?? 60) * time.second + time.second, retry(0));
       this.pause(now + delay, 'ESI’s error budget is low or exhausted.');
     }
     if (response.status === 429) {
+      this.metrics?.count('esi_http_429');
       this.pause(now + retry(bucket ? window : time.minute), 'ESI rate limited the app.');
-    } else if (remaining !== null && remaining <= Math.max(10, Math.ceil(Number(bucket?.[1] || 0) * 0.02))) {
+    } else if (remaining !== null && remaining <= Math.max(40, Math.ceil(Number(bucket?.[1] || 0) * 0.02))) {
+      this.metrics?.count('esi_token_budget_backoff');
       this.pause(now + window, 'ESI’s request budget is low.');
     }
     if (response.status >= 500) {
+      this.metrics?.count('esi_upstream_backoff');
       this.pause(now + Math.max(time.minute, retry(time.minute)), `ESI returned HTTP ${response.status}.`);
     }
   }
@@ -115,15 +126,16 @@ export class Esi {
       if (characterId && this.sso.session(requiredScope, characterId).id !== characterId) {
         throw new UserError('The authorized EVE character changed. Run the tool again.', { code: 'AUTHORIZATION_CHANGED' });
       }
-      const cached = this.store.get(key);
-      if (cached?.expires > Date.now()) {
+      const now = Date.now();
+      const cached = this.store.getFresh(key, now);
+      if (cached) {
         if (cached.discarded) throw new UserError(`Your local order data was cleared. ESI can be checked after ${new Date(cached.expires).toISOString()}.`,
           { code: 'ESI_BACKOFF', retryAt: cached.expires });
         return cached;
       }
       this.checkAccess();
-      const failed = this.store.get(`${key}:failure`);
-      if (failed?.expires > Date.now()) throw new UserError(failed.message, { code: failed.code ?? 'ESI_CACHED_FAILURE',
+      const failed = this.store.getFresh(`${key}:failure`, now);
+      if (failed) throw new UserError(failed.message, { code: failed.code ?? 'ESI_CACHED_FAILURE',
         retryAt: failed.expires, retryable: !['MISSING_PERMISSION', 'ESI_NOT_FOUND'].includes(failed.code),
         context: { path: url.pathname, cached: true, http_status: failed.status } });
       return null;
@@ -133,28 +145,59 @@ export class Esi {
     this.metrics?.record('esi_cache_lookup', lookupStarted);
     if (this.metrics) this.metrics.cache.esi[immediate ? 'hits' : 'misses'] += 1;
     if (immediate) return immediate;
+    this.metrics?.dependencyMiss();
 
     const authEpoch = this.store.get('auth:epoch') || 0;
+    const flightKey = characterId ? `${key}:${authEpoch}` : key;
+    let flight = this.inflight.get(flightKey);
+    if (flight) {
+      this.metrics?.count('esi_inflight_deduplicated');
+      if (!background && flight.background) {
+        flight.background = false;
+        if (flight.ticket !== undefined) this.store.promoteEsi(flight.ticket);
+      }
+    } else {
+      flight = { background };
+      flight.promise = this.request(url, key, cachedResponse, flight, { fallback, characterId, requiredScope, post, history, authEpoch })
+        .finally(() => this.inflight.delete(flightKey));
+      this.inflight.set(flightKey, flight);
+    }
+    const result = await flight.promise;
+    if (characterId) {
+      this.sso.session(requiredScope, characterId);
+      if ((this.store.get('auth:epoch') || 0) !== authEpoch) {
+        throw new UserError('The saved EVE authorization changed. Run the tool again.', { code: 'AUTHORIZATION_CHANGED' });
+      }
+    }
+    return result;
+  }
+
+  async request(url, key, cachedResponse, flight, { fallback, characterId, requiredScope, post, history, authEpoch }) {
     const token = characterId ? await this.sso.access(characterId, requiredScope) : null;
     const queueStarted = performance.now();
-    const wait = background ? 30 * time.second : 12 * time.second;
-    const ticket = this.store.enqueueEsi(background, history, Date.now() + wait);
+    const wait = flight.background ? 30 * time.second : 12 * time.second;
+    const ticket = this.store.enqueueEsi(key, flight.background, history, Date.now() + wait);
+    flight.ticket = ticket;
     let active = false;
     try {
       while (true) {
         const cached = cachedResponse();
-        if (cached) return cached;
+        if (cached) {
+          this.metrics?.count('esi_queue_cache_reuse');
+          return cached;
+        }
         if (performance.now() - queueStarted >= wait) {
-          const retryAt = Math.max(Date.now() + time.second, this.store.get('pace:esi') || 0,
-            history ? this.store.get('pace:history') || 0 : 0);
+          const pace = this.store.esiPace();
+          const retryAt = Math.max(Date.now() + time.second, pace.global_at, history ? pace.history_at : 0);
+          this.metrics?.count('esi_queue_timeout');
           throw new UserError(`ESI request queue is busy. Retry after ${new Date(retryAt).toISOString()}.`,
-            { code: 'ESI_BUSY', retryAt, context: { path: url.pathname, priority: background ? 'background' : 'foreground' } });
+            { code: 'ESI_BUSY', retryAt, context: { path: url.pathname, priority: flight.background ? 'background' : 'foreground' } });
         }
         active = this.store.claimEsi(ticket, Date.now());
         if (active) break;
         await sleep(40);
       }
-      this.metrics?.record(background ? 'esi_background_queue' : 'esi_foreground_queue', queueStarted);
+      this.metrics?.record(flight.background ? 'esi_background_queue' : 'esi_foreground_queue', queueStarted);
       const completed = cachedResponse();
       if (completed) return completed;
       const cached = this.store.get(key);
@@ -198,7 +241,8 @@ export class Esi {
         }
         this.checkAccess();
         const roleHint = response.status === 403 ? corporationRoleHints.get(requiredScope) : null;
-        const expires = checked + (response.status < 500 ? 15 : 1) * time.minute;
+        const cooldown = (response.status < 500 ? 15 : 1) * time.minute;
+        const expires = checked + Math.max(cooldown, retryDelay(response.headers.get('Retry-After'), checked, 0));
         let message = response.status === 404
           ? `ESI found no resource at ${url.pathname}. Check the item, region, or character.`
           : `ESI returned HTTP ${response.status}.${[401, 403].includes(response.status) ? ' Check your EVE authorization.' : ''}`;
@@ -233,12 +277,13 @@ export class Esi {
       const expires = cacheUntil(response.headers, checked, fallback);
       const entry = {
         body, checked, expires, fetched: response.status === 304 ? cached.fetched ?? cached.checked : checked,
+        boundary: epoch(response.headers.get('Expires')) || expires,
         etag: response.headers.get('ETag') || (response.status === 304 ? cached.etag : null),
         modified: epoch(response.headers.get('Last-Modified')) || (response.status === 304 ? cached.modified : 0),
         pages: integerHeader(response.headers, 'X-Pages') ?? (response.status === 304 ? cached.pages : null),
       };
       entry.cacheable = !/\bno-store\b/i.test(response.headers.get('Cache-Control') || '');
-      this.store.transaction(() => {
+      const save = () => {
         if (characterId) {
           this.sso.session(requiredScope, characterId);
           if ((this.store.get('auth:epoch') || 0) !== authEpoch) {
@@ -251,7 +296,9 @@ export class Esi {
           const message = 'ESI marked this data as unavailable for local caching. Wait for the next cache window.';
           this.store.set(`${key}:failure`, { message, expires, code: 'ESI_BACKOFF' }, expires);
         }
-      });
+      };
+      if (characterId || !entry.cacheable) this.store.transaction(save);
+      else save();
       return entry;
     } finally {
       if (active) this.store.releaseEsi(ticket);
@@ -265,32 +312,71 @@ export class Esi {
     const maximum = options.maxPages ?? maxPages;
     if (count > maximum) throw new UserError(`ESI reported more than ${maximum} pages. This tool cannot return a complete snapshot.`);
     if (!Array.isArray(first.body)) throw new UserError('ESI did not return the expected list.');
-    options.onProgress?.(1, count);
-    if (count <= 1) return this.snapshot(first, first.body);
+    // A full market page without X-Pages could be the first of a larger book.
+    if (options.parallel && (first.pages === 0 || (first.pages == null && first.body.length >= 1000))) {
+      throw new UserError('ESI did not provide a valid regional page count.',
+        { code: 'ESI_SNAPSHOT_HEADERS', retryAt: first.expires, context: { received_pages: first.pages } });
+    }
+    options.onProgress?.(1, count, { generation: first.modified || null, boundary: first.boundary ?? first.expires });
+    if (count <= 1) return this.snapshot(options.parallel ? { ...first, expires: Math.min(first.expires, first.boundary ?? first.expires) } : first, first.body);
     if (!options.paginated || !first.modified) throw new UserError('ESI did not provide enough information to verify all pages.');
 
-    const rows = [...first.body];
-    const metadata = { ...first };
-    for (let page = 2; page <= count; page += 1) {
-      if (metadata.expires <= Date.now()) throw new UserError('The ESI snapshot expired mid-read.', { code: 'ESI_SNAPSHOT_EXPIRED', retryAt: Date.now() + time.second });
-      const next = await this.read(path, { ...query, page }, options);
-      if (!Array.isArray(next.body) || first.modified !== next.modified || next.pages !== first.pages) {
-        const retryAt = Math.max(first.expires, next.expires);
-        throw new UserError(`ESI pages belong to different snapshots. Try again after ${new Date(retryAt).toISOString()}.`,
-          { code: 'ESI_SNAPSHOT_CHANGED', retryAt });
-      }
-      rows.push(...next.body);
-      metadata.expires = Math.min(metadata.expires, next.expires);
-      metadata.checked = Math.min(metadata.checked, next.checked);
-      metadata.fetched = Math.min(metadata.fetched ?? first.checked, next.fetched ?? next.checked);
-      metadata.cacheable = metadata.cacheable !== false && next.cacheable !== false;
-      options.onProgress?.(page, count);
+    const boundary = (entry) => Math.min(entry.expires, entry.boundary ?? entry.expires);
+    if (options.parallel && boundary(first) - Date.now() < (count - 1) * (esiStartInterval + 40) + 8 * time.second) {
+      throw new UserError('Too little time remains in the current ESI cache window to collect the region.',
+        { code: 'ESI_SNAPSHOT_WINDOW', retryAt: first.expires,
+          context: { pages_total: count, cache_boundary: new Date(boundary(first)).toISOString() } });
     }
+    const rows = [first.body];
+    const ids = new Set();
     const idField = options.idField || 'order_id';
-    if (new Set(rows.map((row) => row[idField])).size !== rows.length) {
-      throw new UserError('ESI returned duplicate entries across pages. Try again after the cache refreshes.');
-    }
-    return this.snapshot(metadata, rows);
+    const checkIds = (data, page, retryAt) => {
+      for (const row of data) {
+        const id = row?.[idField];
+        if (id == null || ids.has(id)) throw new UserError('ESI returned a missing or duplicate entry ID across pages.',
+          { code: 'ESI_SNAPSHOT_IDS', retryAt, context: { page, id_field: idField } });
+        ids.add(id);
+      }
+    };
+    checkIds(first.body, 1, first.expires);
+    const metadata = { ...first };
+    let completed = 1;
+    let nextPage = 2;
+    let failure;
+    const expired = () => new UserError('The ESI snapshot expired mid-read.',
+      { code: 'ESI_SNAPSHOT_EXPIRED', retryAt: first.expires, context: { pages_completed: completed, pages_total: count } });
+    const worker = async () => {
+      while (!failure && nextPage <= count) {
+        const page = nextPage++;
+        try {
+          if (boundary(metadata) <= Date.now()) throw expired();
+          const next = await this.read(path, { ...query, page }, options);
+          if (!Array.isArray(next.body) || first.modified !== next.modified || next.pages !== first.pages) {
+            const retryAt = Math.max(first.expires, next.expires);
+            throw new UserError(`ESI pages belong to different snapshots. Try again after ${new Date(retryAt).toISOString()}.`,
+              { code: 'ESI_SNAPSHOT_CHANGED', retryAt, context: { page, expected_last_modified: new Date(first.modified).toISOString(),
+                received_last_modified: next.modified ? new Date(next.modified).toISOString() : null,
+                expected_pages: first.pages, received_pages: next.pages } });
+          }
+          checkIds(next.body, page, Math.max(first.expires, next.expires));
+          rows[page - 1] = next.body;
+          metadata.boundary = Math.min(boundary(metadata), boundary(next));
+          metadata.expires = Math.min(metadata.expires, next.expires);
+          if (metadata.boundary <= Date.now()) throw expired();
+          metadata.checked = Math.min(metadata.checked, next.checked);
+          metadata.fetched = Math.min(metadata.fetched ?? first.checked, next.fetched ?? next.checked);
+          metadata.cacheable = metadata.cacheable !== false && next.cacheable !== false;
+          options.onProgress?.(++completed, count);
+        } catch (error) {
+          failure ??= error;
+          if (error.retryAt > (failure.retryAt ?? 0)) failure.retryAt = error.retryAt;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(options.parallel ?? 1, count - 1) }, worker));
+    if (failure) throw failure;
+    if (options.parallel) metadata.expires = boundary(metadata);
+    return this.snapshot(metadata, rows.flat());
   }
 
   snapshot(entry, data) {

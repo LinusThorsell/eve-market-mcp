@@ -6,8 +6,10 @@ import { time, UserError } from './config.js';
 
 const compress = promisify(gzip);
 const decompress = promisify(gunzip);
-const retention = time.hour;
+const retention = time.day;
 const lease = 45 * time.second;
+const checkpoint = 4 * time.second;
+const maxAttempts = 4;
 const iso = (ms) => new Date(ms).toISOString();
 
 export class RegionalSnapshots {
@@ -16,6 +18,12 @@ export class RegionalSnapshots {
     this.snapshots = new Map();
     this.jobs = new Map();
     this.loads = new Map();
+    this.retries = new Map();
+    this.progress = new Map();
+    for (const region of this.store.regionalJobIds()) {
+      const job = this.store.get(this.key(region, 'job'));
+      if (job?.state === 'failed' || job?.state === 'collecting') this.scheduleRetry(region, job);
+    }
   }
 
   key(region, kind) {
@@ -27,7 +35,9 @@ export class RegionalSnapshots {
     const snapshot = this.store.get(this.key(region, 'snapshot'));
     const available = snapshot?.retain_until > now;
     const stale = available && Date.parse(snapshot.freshness.expires_at) <= now;
-    const job = this.store.get(this.key(region, 'job'));
+    const saved = this.store.get(this.key(region, 'job'));
+    const local = this.progress.get(region);
+    const job = local && local.id === saved?.id ? local : saved;
     const collecting = job?.state === 'collecting' && job.lease_until > now;
     const failed = job?.state === 'failed';
     let lastError = failed ? job.error : job?.state === 'collecting' && !collecting
@@ -40,14 +50,27 @@ export class RegionalSnapshots {
     const active = this.store.get('market-scan:active');
     const otherRegion = active?.until > now && active.region !== region ? active.region : null;
     const retry = Math.max(job?.retry_at ?? 0, guard?.until ?? 0);
+    const elapsed = (Date.parse(job?.last_progress_at) - Date.parse(job?.started_at)) / time.second;
+    const throughput = elapsed > 0 && job.pages_completed > 1 ? (job.pages_completed - 1) / elapsed : null;
     return {
       region_id: region, status: collecting ? 'collecting' : (available && !stale) ? 'ready' : lastError ? 'failed' : available ? 'stale' : 'idle',
       job_id: job?.id ?? null, pages_completed: job?.pages_completed ?? 0, pages_total: job?.pages_total ?? null,
       progress_percent: job?.pages_total ? Math.round(10000 * job.pages_completed / job.pages_total) / 100 : null,
       started_at: job?.started_at ?? null, last_progress_at: job?.last_progress_at ?? null,
+      pages_per_second: throughput === null ? null : +throughput.toFixed(2),
+      estimated_remaining_seconds: collecting && throughput && job.pages_total
+        ? Math.ceil((job.pages_total - job.pages_completed) / throughput) : null,
+      collecting_cache_boundary: job?.boundary ? iso(job.boundary) : null,
+      refresh_failure_count: job?.failures ?? 0,
+      last_refresh_failure: job?.last_failure ?? job?.error ?? null,
+      last_successful_snapshot_at: snapshot?.completed_at ?? (snapshot ? snapshot.freshness.fetched_at : null),
+      snapshot_age_seconds: available
+        ? Math.max(0, Math.floor((now - Date.parse(snapshot.freshness.last_modified ?? snapshot.freshness.fetched_at)) / time.second)) : null,
       next_poll_at: retry > now ? iso(retry) : collecting || otherRegion ? iso(now + 3 * time.second) : null,
       waiting_for_region_id: otherRegion,
       snapshot_available: Boolean(available), snapshot_complete: Boolean(available), snapshot_stale: Boolean(stale),
+      snapshot_order_count: available ? snapshot.order_count ?? null : null,
+      snapshot_pages: available ? snapshot.pages ?? null : null,
       snapshot_freshness: available ? { ...snapshot.freshness, stale } : null, last_error: lastError,
     };
   }
@@ -57,9 +80,10 @@ export class RegionalSnapshots {
     return current && Date.parse(current.freshness.expires_at) > Date.now() ? current : null;
   }
 
-  async load(region) {
+  async load(region, { freshOnly = false } = {}) {
     const meta = this.store.get(this.key(region, 'snapshot'));
     if (!meta || meta.retain_until <= Date.now()) return null;
+    if (freshOnly && Date.parse(meta.freshness.expires_at) <= Date.now()) return null;
     const current = this.snapshots.get(region);
     if (current?.snapshot_id === meta.id) return current;
     if (!this.loads.has(region)) {
@@ -81,10 +105,29 @@ export class RegionalSnapshots {
     return this.loads.get(region);
   }
 
-  start(region) {
+  scheduleRetry(region, job) {
+    if (this.retries.has(region) || job.error?.retryable === false || (job.attempt ?? 1) >= maxAttempts) return;
+    const guard = this.store.get('guard:esi');
+    if (guard?.until === null) return;
+    const at = Math.max(Date.now() + time.second, job.retry_at ?? 0, job.lease_until ?? 0,
+      guard?.until ?? 0, this.store.get('market-scan:active')?.until ?? 0);
+    // Avoid long Node timer overflow and let another process hold the same retry safely.
+    const timer = setTimeout(() => {
+      this.retries.delete(region);
+      const current = this.store.get(this.key(region, 'job'));
+      if (current?.id !== job.id || current.state === 'ready') return;
+      if (!this.start(region, { automatic: true })) this.scheduleRetry(region, current);
+    }, Math.min(at - Date.now(), 2_147_483_647));
+    timer.unref();
+    this.retries.set(region, timer);
+  }
+
+  start(region, { automatic = false } = {}) {
     if (this.jobs.has(region)) return this.jobs.get(region);
     const now = Date.now();
     const key = this.key(region, 'job');
+    const current = this.store.get(key);
+    if (current?.lease_until > now || current?.retry_at > now || this.store.get('market-scan:active')?.until > now) return null;
     const job = this.store.transaction(() => {
       const previous = this.store.get(key);
       if (previous?.lease_until > now || previous?.retry_at > now) return null;
@@ -92,12 +135,17 @@ export class RegionalSnapshots {
       if (guard?.until === null || guard?.until > now) return null;
       if (this.store.get('market-scan:active')?.until > now) return null;
       const next = { id: randomUUID(), state: 'collecting', started_at: iso(now), last_progress_at: iso(now),
-        pages_completed: 0, pages_total: null, lease_until: now + lease };
+        pages_completed: 0, pages_total: null, lease_until: now + lease,
+        failures: previous?.failures ?? 0, last_failure: previous?.last_failure ?? previous?.error ?? null,
+        attempt: automatic ? (previous?.attempt ?? 1) + 1 : 1 };
       this.store.set(key, next, now + retention);
       this.store.set('market-scan:active', { id: next.id, region, until: next.lease_until }, next.lease_until);
       return next;
     });
     if (!job) return null;
+    clearTimeout(this.retries.get(region));
+    this.retries.delete(region);
+    this.progress.set(region, job);
     const update = (patch, write) => this.store.transaction(() => {
       if (this.store.get(key)?.id !== job.id) return false;
       write?.();
@@ -110,21 +158,41 @@ export class RegionalSnapshots {
       return true;
     });
     const task = (async () => {
+      let written = now;
+      const renew = setInterval(() => {
+        const at = Date.now();
+        if (at - written < checkpoint) return;
+        try {
+          if (update({ lease_until: at + lease })) written = at;
+        } catch {
+          // A later checkpoint will retry. The final install still checks ownership.
+        }
+      }, checkpoint);
+      renew.unref();
       try {
-        const snapshot = await this.collect(region, (completed, total) => {
+        const snapshot = await this.collect(region, (completed, total, generation) => {
           const at = Date.now();
-          if (!update({ pages_completed: completed, pages_total: total, last_progress_at: iso(at), lease_until: at + lease })) {
+          Object.assign(job, { pages_completed: completed, pages_total: total, last_progress_at: iso(at),
+            ...(generation && { boundary: generation.boundary }) });
+          if ((completed === 1 || at - written >= checkpoint) && !update({ lease_until: at + lease })) {
             throw new UserError('This regional snapshot job has been replaced.', { code: 'SCAN_INTERRUPTED', retryable: true });
           }
+          if (completed === 1 || at - written >= checkpoint) written = at;
         });
         if (snapshot.cacheable === false) throw new UserError('ESI did not permit caching a page in the regional snapshot.',
           { code: 'ESI_BACKOFF', retryAt: Date.parse(snapshot.freshness.expires_at) });
         const payload = (await compress(JSON.stringify(snapshot.data))).toString('base64');
         const retainUntil = Date.parse(snapshot.freshness.expires_at) + retention;
         const installed = update({ state: 'ready', lease_until: 0 }, () => {
+          const current = this.store.get(this.key(region, 'snapshot'));
+          if (current?.freshness.last_modified > snapshot.freshness.last_modified) {
+            throw new UserError('ESI returned a regional generation older than the last complete snapshot.',
+              { code: 'ESI_SNAPSHOT_CHANGED', retryAt: Date.parse(snapshot.freshness.expires_at) });
+          }
           this.store.pruneRegionalSnapshots(Date.now());
           this.store.set(this.key(region, 'snapshot-data'), { id: job.id, payload }, retainUntil);
-          this.store.set(this.key(region, 'snapshot'), { id: job.id, freshness: snapshot.freshness, retain_until: retainUntil }, retainUntil);
+          this.store.set(this.key(region, 'snapshot'), { id: job.id, freshness: snapshot.freshness,
+            pages: job.pages_total, order_count: snapshot.data.length, completed_at: iso(Date.now()), retain_until: retainUntil }, retainUntil);
         });
         if (!installed) return null;
         const complete = { ...snapshot, snapshot_id: job.id };
@@ -132,14 +200,24 @@ export class RegionalSnapshots {
         this.snapshots.set(region, complete);
         return complete;
       } catch (error) {
-        const retryAt = Math.max(Date.now() + 10 * time.second, error.retryAt ?? 0);
-        update({ state: 'failed', lease_until: 0, retry_at: retryAt, error: {
-          error_code: error instanceof UserError ? error.code : 'SCAN_FAILED', retryable: true,
+        const retryAt = Math.max(Date.now() + time.second, error.retryAt ?? Date.now() + 10 * time.second);
+        const retryable = !['ESI_ACCESS_REFUSED', 'ESI_NOT_FOUND', 'MISSING_PERMISSION'].includes(error?.code);
+        const failure = {
+          error_code: error instanceof UserError ? error.code : 'SCAN_FAILED', retryable,
           retry_at: iso(retryAt), message: error instanceof UserError ? error.message : 'The regional market snapshot could not be collected.',
-        } });
+          ...(error instanceof UserError && error.context ? { additional_context: error.context } : {}),
+        };
+        update({ state: 'failed', lease_until: 0, retry_at: retryAt, failures: job.failures + 1, error: failure,
+          last_failure: { ...failure, failed_at: iso(Date.now()) } });
         return null;
+      } finally {
+        clearInterval(renew);
       }
-    })().finally(() => this.jobs.delete(region));
+    })().finally(() => {
+      this.jobs.delete(region);
+      this.progress.delete(region);
+      if (job.state === 'failed') this.scheduleRetry(region, job);
+    });
     this.jobs.set(region, task);
     return task;
   }

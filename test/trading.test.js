@@ -159,7 +159,8 @@ test('one bulk review shares quotes and fees across eleven orders and survives o
     requests.push('fees');
     return { sales_tax_percent: 5, broker_percent: 2, relist_discount_percent: 50 };
   } };
-  const result = await new Portfolio(wallet, market, character, universe).reviewOrders({
+  const portfolio = new Portfolio(wallet, market, character, universe);
+  const result = await portfolio.reviewOrders({
     include_market_history: true, include_profitability: true, limit: 50,
   });
   assert.equal(result.examined, 11);
@@ -169,6 +170,15 @@ test('one bulk review shares quotes and fees across eleven orders and survives o
   assert.equal(result.reviews.find((row) => row.order.order_id === '100').recommended_reprice_isk, null);
   assert.equal(result.reviews.find((row) => row.order.order_id === '110').error_code, 'ESI_NOT_FOUND');
   assert.deepEqual(requests, ['corporation_orders', 'personal_orders', 'book:34', 'fees', 'history:34', 'book:35']);
+  const paged = [];
+  let offset = 0;
+  for (let page = 0; page < 3; page++) {
+    const result = await portfolio.reviewOrders({ limit: 4, offset });
+    paged.push(...result.reviews.map(({ order }) => order.order_id));
+    offset = result.next_offset;
+  }
+  assert.equal(offset, null);
+  assert.deepEqual(paged.sort(), active.map(({ order_id }) => order_id));
 });
 
 test('liquidation skips a bid below minimum volume, uses eligible depth, and reports what remains', () => {

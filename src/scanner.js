@@ -18,11 +18,11 @@ export class Scanner {
     if (!book) return { status: collection.status === 'failed' ? 'regional_snapshot_failed' : 'loading_regional_snapshot',
       venue, collection, message: collection.last_error?.message ?? 'A paced regional snapshot is being collected. Check eve_market_scan_status for progress.' };
 
-    const balance = await this.wallet.accountBalance(account);
+    const [balance, reconciliation, assets, fees] = await Promise.all([
+      this.wallet.accountBalance(account), this.market.characterOrders(account, false),
+      this.character.fetchTradingAssets(account), this.character.fees({ character_id: account.id, location_id: venue.location_id }),
+    ]);
     const available = Math.min(balance.available_isk, budget ?? Infinity);
-    const reconciliation = await this.market.characterOrders(account, false);
-    const assets = await this.character.fetchTradingAssets(account);
-    const fees = await this.character.fees({ character_id: account.id, location_id: venue.location_id });
     if (fees.broker_percent === null) throw new UserError('This market has no verified broker rate for automated scanning. Choose an NPC station.');
 
     const exposure = new Map();
@@ -39,20 +39,22 @@ export class Scanner {
       if (exclude_existing_positions && exposure.has(row.type_id)) continue;
       if (!row.is_buy_order && row.location_id !== venue.location_id) continue;
       if (row.is_buy_order && row.location_id !== venue.location_id && row.range === 'station') continue;
-      if (!markets.has(row.type_id)) markets.set(row.type_id, { orders: [], bid: 0, ask: Infinity });
+      if (!markets.has(row.type_id)) markets.set(row.type_id, { orders: [], bid: 0, unverifiedBid: Infinity, ask: Infinity });
       const market = markets.get(row.type_id);
       market.orders.push(row);
       if (row.is_buy_order && (row.location_id === venue.location_id || row.system_id === venue.system_id || row.range === 'region')) {
         market.bid = Math.max(row.price, market.bid);
       } else if (!row.is_buy_order) market.ask = Math.min(row.price, market.ask);
+      else if (row.system_id && /^\d+$/.test(row.range ?? '')) market.unverifiedBid = Math.min(row.price, market.unverifiedBid);
     }
 
     const rates = { buy_broker_percent: fees.broker_percent, sell_broker_percent: fees.broker_percent,
       sales_tax_percent: fees.sales_tax_percent, buy_mode: 'listing', sell_mode: 'listing' };
     const shortlist = [];
     for (const [type_id, market] of markets) {
-      if (!market.bid || !Number.isFinite(market.ask)) continue;
-      const buy = marketTick(market.bid, 1);
+      const bid = market.bid || market.unverifiedBid;
+      if (!Number.isFinite(bid) || !Number.isFinite(market.ask)) continue;
+      const buy = marketTick(bid, 1);
       const sell = marketTick(market.ask, -1);
       const optimistic = sell * (1 - (rates.sales_tax_percent + rates.sell_broker_percent) / 100) / (buy * (1 + rates.buy_broker_percent / 100)) - 1;
       if (buy > max_unit_price || buy + 100 > available || optimistic < min_net_roi) continue;

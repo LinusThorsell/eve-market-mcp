@@ -27,9 +27,10 @@ export class Market {
     this.sso = sso;
     this.universe = universe;
     this.store = store;
+    this.indexes = new WeakMap();
     this.regional = store ? new RegionalSnapshots(store, (region, onProgress) =>
       esi.array(regionalOrders(region), { order_type: 'all' }, {
-        fallback: 5 * time.minute, paginated: true, maxPages: 650, background: true, onProgress,
+        fallback: 5 * time.minute, paginated: true, maxPages: 650, background: true, parallel: 4, onProgress,
       })) : null;
   }
 
@@ -45,9 +46,19 @@ export class Market {
     return this.regional.status(regionId);
   }
 
-  regionBook(typeId, regionId) {
-    const cached = this.bulkCached(regionId);
-    if (cached) return { ...cached, data: cached.data.filter((order) => order.type_id === typeId) };
+  async regionBook(typeId, regionId) {
+    const cached = this.bulkCached(regionId) ?? await this.regional?.load(regionId, { freshOnly: true });
+    if (cached && Date.parse(cached.freshness.expires_at) > Date.now()) {
+      if (!this.indexes.has(cached.data)) {
+        const index = new Map();
+        for (const order of cached.data) {
+          if (!index.has(order.type_id)) index.set(order.type_id, []);
+          index.get(order.type_id).push(order);
+        }
+        this.indexes.set(cached.data, index);
+      }
+      return { ...cached, data: this.indexes.get(cached.data).get(typeId) ?? [] };
+    }
     return this.esi.array(regionalOrders(regionId), { order_type: 'all', type_id: typeId }, {
       fallback: 5 * time.minute, paginated: true,
     });
@@ -79,14 +90,12 @@ export class Market {
       else if (order.system_id && /^\d+$/.test(order.range)) {
         const pair = `${system}:${order.system_id}`;
         if (!routes.has(pair) && routes.size < 8) {
-          try {
-            routes.set(pair, (await this.universe.route(system, order.system_id)).jumps);
-          } catch (error) {
+          routes.set(pair, Promise.resolve().then(() => this.universe.route(system, order.system_id)).then((result) => result.jumps).catch((error) => {
             if (!(error instanceof UserError)) throw error;
-            routes.set(pair, null);
-          }
+            return null;
+          }));
         }
-        const jumps = routes.get(pair);
+        const jumps = await routes.get(pair);
         if (jumps == null) unresolved += 1;
         else if (jumps <= Number(order.range)) local.push(order);
       } else unresolved += 1;
@@ -166,23 +175,34 @@ export class Market {
       paginated: historical || corporate, maxPages: corporate ? 40 : undefined,
     });
     if (corporate) result.data = result.data.filter((row) => String(row.issued_by) === character.id && row.wallet_division === character.wallet_division);
-    if (this.store) this.store.transaction(() => {
+    if (this.store) {
       const saved = this.sso.session(requiredScope, character.id);
       const owner = orderHistoryOwner({ ...character, clientId: saved.clientId });
       const kind = historical ? 'terminal_orders' : 'active_orders';
       const at = result.freshness.last_checked;
       const observed = corporate ? result.data : result.data.filter((row) => row.is_corporation !== true);
-      if (historical) this.store.retain(owner, kind, observed.map((order) => [order.order_id, { ...order, first_observed_at: at }]));
-      else {
+      if (historical) {
+        const entries = observed.map((order) => [order.order_id, { ...order, first_observed_at: at }]);
+        if (!this.store.hasAllHistory(owner, kind, entries)) this.store.transaction(() => {
+          this.sso.session(requiredScope, character.id);
+          this.store.retain(owner, kind, entries);
+        });
+      } else {
         const key = `private:order-observations:${owner}`;
-        const previous = this.store.get(key);
         const sha = JSON.stringify(observed.map((row) => [row.order_id, row.price, row.volume_remain, row.issued]).sort());
-        if ((!previous || previous.at <= at) && previous?.sha !== sha) {
-          this.store.retain(owner, kind, [[at, { at, orders: observed }]]);
-          this.store.set(key, { at, sha });
-        }
+        const isNew = () => {
+          const previous = this.store.get(key);
+          return (!previous || previous.at <= at) && previous?.sha !== sha;
+        };
+        if (isNew()) this.store.transaction(() => {
+          this.sso.session(requiredScope, character.id);
+          if (isNew()) {
+            this.store.retain(owner, kind, [[at, { at, orders: observed }]]);
+            this.store.set(key, { at, sha });
+          }
+        });
       }
-    });
+    }
     return result;
   }
 

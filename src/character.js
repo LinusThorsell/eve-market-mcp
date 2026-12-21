@@ -218,13 +218,12 @@ export class Character {
 
   async fees({ character_id, location_id, faction_standing, corporation_standing, broker_fee_percent }) {
     const account = this.sso.session(skillsScope, character_id);
-    const { data, freshness } = await this.fetchSkills(account.id);
     const npc = /^60\d{6}$/.test(location_id ?? '');
-    let inputs = null;
-    if (npc && broker_fee_percent === undefined && (faction_standing === undefined || corporation_standing === undefined)
-        && account.scopes?.includes(standingsScope)) {
-      inputs = (await this.standings({ character_id: account.id, station: location_id, limit: 1 })).station_inputs;
-    }
+    const needsStandings = npc && broker_fee_percent === undefined && (faction_standing === undefined || corporation_standing === undefined)
+      && account.scopes?.includes(standingsScope);
+    const [{ data, freshness }, standing] = await Promise.all([this.fetchSkills(account.id),
+      needsStandings ? this.standings({ character_id: account.id, station: location_id, limit: 1 }) : null]);
+    const inputs = standing?.station_inputs;
     const fees = tradingFees(data.skills, faction_standing ?? inputs?.faction_standing ?? 0, corporation_standing ?? inputs?.corporation_standing ?? 0);
     return {
       ...fees, broker_percent: broker_fee_percent ?? (npc || !location_id ? fees.npc_broker_fee_percent : null),
