@@ -24,6 +24,12 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   });
   const cachedProfile = { body: { corporation_id: 1000172 }, expires: Date.now() + time.day };
   state.set(`public:${compatibilityDate}:/characters/123/`, cachedProfile, cachedProfile.expires);
+  const oldWalletErrorKey = `private:${clientId}:123:${compatibilityDate}:/corporations/1000172/wallets/:failure`;
+  const oldWalletError = {
+    message: 'ESI returned HTTP 403 for /corporations/1000172/wallets/. Character is not in the corporation.',
+    expires: Date.now() + 15 * time.minute,
+  };
+  state.set(oldWalletErrorKey, oldWalletError, oldWalletError.expires);
   state.close();
   t.after(() => rmSync(directory, { recursive: true, force: true }));
 
@@ -212,6 +218,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
 
   const reopened = new State(directory);
   try {
+    assert.deepEqual(reopened.get(oldWalletErrorKey), oldWalletError);
     assert.equal(reopened.history(`${clientId}:123`, 'transaction').length, 2);
     assert.equal(reopened.history(`${clientId}:123`, 'journal').length, 2);
     assert.equal(reopened.history(`${clientId}:corporation:90000001:2`, 'transaction').length, 2);
