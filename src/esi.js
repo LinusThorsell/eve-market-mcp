@@ -1,10 +1,27 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { compatibilityDate, time, UserError } from './config.js';
+import { compatibilityDate, corporationOrdersScope, corporationWalletScope, time, UserError } from './config.js';
 import { retryDelay } from './sso.js';
 
 const origin = 'https://esi.evetech.net';
 const maxPages = 20;
 const exactIds = new Set(['order_id', 'location_id', 'item_id', 'transaction_id', 'journal_ref_id', 'context_id']);
+const corporationRoleHints = new Map([
+  [corporationWalletScope, 'Corporation wallet access requires the Accountant or Junior Accountant role on the authorized EVE character.'],
+  [corporationOrdersScope, 'Corporation order access requires the Accountant or Trader role on the authorized EVE character.'],
+]);
+
+function corporationRefusal(body, token) {
+  try {
+    const { error } = JSON.parse(body);
+    if (typeof error !== 'string') return null;
+    const detail = error.replaceAll(token, '[redacted]')
+      .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 400);
+    return detail && !/^(?:forbidden|permission denied|access denied)[.!]?$/i.test(detail) ? detail : null;
+  } catch {
+    return null;
+  }
+}
 
 function epoch(value) {
   return Date.parse(value) || 0;
@@ -136,10 +153,16 @@ export class Esi {
           this.pause(null, 'ESI access was refused. Check CCP’s response or contact EVE Support before resuming the app.');
         }
         this.checkAccess();
-        const message = response.status === 404
+        const roleHint = response.status === 403 ? corporationRoleHints.get(requiredScope) : null;
+        const expires = checked + (response.status < 500 ? 15 : 1) * time.minute;
+        let message = response.status === 404
           ? 'ESI found no resource for these identifiers. Check the item, region, or character.'
           : `ESI returned HTTP ${response.status}.${[401, 403].includes(response.status) ? ' Check your EVE authorization.' : ''}`;
-        const expires = checked + (response.status < 500 ? 15 : 1) * time.minute;
+        if (roleHint) {
+          const reason = corporationRefusal(body, token);
+          const detail = reason ? `CCP reported “${reason}”.` : roleHint;
+          message = `ESI returned HTTP 403 for ${url.pathname}. ${detail} Another request can be sent after ${new Date(expires).toISOString()}.`;
+        }
         this.store.set(`${key}:failure`, { message, expires }, expires);
         throw new UserError(message);
       }

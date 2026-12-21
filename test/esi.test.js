@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { compatibilityDate, time } from '../src/config.js';
+import { compatibilityDate, corporationWalletScope, time, walletScope } from '../src/config.js';
 import { Esi } from '../src/esi.js';
 import { State } from '../src/state.js';
 
@@ -120,6 +120,51 @@ test('preserves a CCP ban response across a fresh server start', async (t) => {
     restarted.close();
   }
   assert.equal(requests, 1);
+});
+
+test('explains a corporation wallet refusal without blocking the personal wallet', async (t) => {
+  const { state } = fixture(t);
+  const requests = [];
+  const sso = { session: () => ({ id: '123' }), access: () => 'verified-token' };
+  const esi = new Esi({ userAgent: contact, clientId: 'test-client' }, state, sso, async (url) => {
+    requests.push(url.pathname);
+    t.mock.timers.tick(time.second);
+    return url.pathname.startsWith('/corporations/')
+      ? Response.json({ error: 'Forbidden' }, { status: 403 })
+      : Response.json(42);
+  });
+  const corporate = () => esi.read('/corporations/456/wallets/', {}, {
+    characterId: '123', fallback: time.minute, requiredScope: corporationWalletScope,
+  });
+  const retryAt = new Date(start + time.second + 15 * time.minute).toISOString();
+  const checkRefusal = (error) => {
+    assert.match(error.message, /HTTP 403.*Accountant or Junior Accountant/);
+    assert.ok(error.message.includes(retryAt));
+    return true;
+  };
+  await assert.rejects(corporate, checkRefusal);
+  await assert.rejects(corporate, checkRefusal);
+  const personal = await esi.read('/characters/123/wallet/', {}, {
+    characterId: '123', fallback: time.minute, requiredScope: walletScope,
+  });
+  assert.equal(personal.body, 42);
+  assert.deepEqual(requests, ['/corporations/456/wallets/', '/characters/123/wallet/']);
+});
+
+test('preserves useful corporation refusal details without returning bearer credentials', async (t) => {
+  const { state } = fixture(t);
+  const token = 'mock-esi-access-token';
+  const esi = new Esi({ userAgent: contact, clientId: 'test-client' }, state, {
+    session: () => ({ id: '123' }), access: () => token,
+  }, async () => Response.json({ error: `Character is not in this corporation.\nBearer ${token}` }, { status: 403 }));
+  await assert.rejects(() => esi.read('/corporations/456/wallets/', {}, {
+    characterId: '123', fallback: time.minute, requiredScope: corporationWalletScope,
+  }), (error) => {
+    assert.match(error.message, /403 for \/corporations\/456\/wallets\//);
+    assert.match(error.message, /CCP reported “Character is not in this corporation/);
+    assert.doesNotMatch(error.message, /mock-esi-access-token|\n/);
+    return true;
+  });
 });
 
 test('discards mixed-generation pages and reuses their individual caches', async (t) => {

@@ -1,4 +1,4 @@
-import { assetsScope, queueScope, skillsScope, standingsScope, time, UserError } from './config.js';
+import { assetsScope, corporationRolesScope, queueScope, skillsScope, standingsScope, time, UserError } from './config.js';
 import { inventoryBasis, reconcile, walletLabel } from './wallet.js';
 
 const tradeSkills = new Map([
@@ -107,6 +107,26 @@ export class Character {
     this.market = market;
     this.universe = universe;
     this.wallet = wallet;
+  }
+
+  async list({ character_id, include_corporation_roles = false }) {
+    const characters = this.sso.characters();
+    const result = { characters, default_corporation_wallet_division: this.wallet.defaultDivision ?? null };
+    if (!include_corporation_roles) return result;
+
+    const selected = characters.find(({ id, active }) => character_id ? id === character_id : active);
+    if (!selected) throw new UserError('No saved EVE character matches this request. Run EVE login or select a saved character ID.');
+    try {
+      const { id } = this.sso.session(corporationRolesScope, selected.id);
+      const entry = await this.esi.read(`/characters/${id}/roles/`, {}, {
+        characterId: id, requiredScope: corporationRolesScope, fallback: time.hour,
+      });
+      selected.corporation_roles = this.esi.snapshot(entry, entry.body);
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      selected.corporation_roles = { data: null, freshness: null, error: error.message };
+    }
+    return result;
   }
 
   async itemNames(typeIds) {

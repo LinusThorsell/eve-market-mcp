@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { characterScopes, corporationScopes, time } from '../src/config.js';
+import { characterScopes, corporationScopes, corporationWalletScope, time } from '../src/config.js';
 import { State } from '../src/state.js';
 
 test('discovers and invokes all tools over the real stdio MCP transport', (t) => {
@@ -17,6 +17,7 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     accessToken: 'simulated-esi-token', refreshToken: 'simulated-refresh-token', exp: Date.now() + time.hour,
     scopes: [...characterScopes, ...corporationScopes],
   });
+  state.set(`auth:${clientId}:456`, { id: '456', name: 'Other Pilot', clientId, scopes: [corporationWalletScope] });
   state.close();
   t.after(() => rmSync(directory, { recursive: true, force: true }));
 
@@ -54,6 +55,8 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
     tool('eve_wallet_transactions', { wallet_division: 2, side: 'sell' }),
     tool('eve_trading_portfolio', { wallet_division: 2 }),
     tool('eve_character_orders', { wallet_division: 2 }),
+    tool('eve_list_characters', { include_corporation_roles: true }),
+    tool('eve_list_characters', { include_corporation_roles: true, character_id: 456 }),
   ];
   const input = join(directory, 'rpc.in');
   const output = join(directory, 'rpc.out');
@@ -143,7 +146,9 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(portfolio.inventory.positions[0].unrealized_on_matched_units_isk, 170);
   assert.equal(portfolio.order_changes.terminal_state_counts.cancelled, 1);
   assert.equal(resultAt(17).net_profit_isk, 8600);
-  assert.equal(resultAt(18).characters[0].active, true);
+  const savedCharacters = resultAt(18).characters;
+  assert.equal(savedCharacters.find(({ id }) => id === '123').active, true);
+  assert.ok(savedCharacters.every(({ corporation_roles }) => corporation_roles === undefined));
   assert.equal(resultAt(19).station_inputs.faction_id, 500001);
   assert.equal(resultAt(20).markets.length, 2);
   assert.equal(resultAt(21).category_name, 'Material');
@@ -167,6 +172,15 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   assert.equal(corporate.order_changes.terminal_state_counts.cancelled, 1);
   assert.equal(corporate.order_changes.terminal_state_counts.expired, undefined);
   assert.deepEqual(resultAt(30).orders.map((order) => order.order_id), ['87656']);
+  const roles = resultAt(31).characters.find(({ id }) => id === '123').corporation_roles;
+  assert.deepEqual(roles.data, { roles: ['Director'], roles_at_hq: ['Account_Take_5'] });
+  assert.ok(Number.isFinite(Date.parse(roles.freshness.fetched_at)));
+  assert.ok(Date.parse(roles.freshness.expires_at) > Date.parse(roles.freshness.fetched_at));
+  const missingRoles = resultAt(32).characters.find(({ id }) => id === '456');
+  assert.deepEqual(missingRoles.scopes, [corporationWalletScope]);
+  assert.equal(missingRoles.corporation_roles.data, null);
+  assert.equal(missingRoles.corporation_roles.freshness, null);
+  assert.match(missingRoles.corporation_roles.error, /esi-characters\.read_corporation_roles\.v1/);
 
   const reopened = new State(directory);
   try {

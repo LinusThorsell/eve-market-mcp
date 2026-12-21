@@ -15,7 +15,8 @@ export const searchScope = 'esi-search.search_structures.v1';
 export const characterScopes = [scope, skillsScope, assetsScope, walletScope, standingsScope, queueScope, searchScope];
 export const corporationWalletScope = 'esi-wallet.read_corporation_wallets.v1';
 export const corporationOrdersScope = 'esi-markets.read_corporation_orders.v1';
-export const corporationScopes = [corporationWalletScope, corporationOrdersScope];
+export const corporationRolesScope = 'esi-characters.read_corporation_roles.v1';
+export const corporationScopes = [corporationWalletScope, corporationOrdersScope, corporationRolesScope];
 export const compatibilityDate = '2026-12-20';
 export const time = { second: 1_000, minute: 60_000, hour: 3_600_000, day: 86_400_000 };
 

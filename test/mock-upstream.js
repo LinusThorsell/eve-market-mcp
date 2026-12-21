@@ -102,6 +102,7 @@ globalThis.fetch = async (url, options) => {
     ]);
   }
   if (url.pathname === '/characters/123/standings/') return Response.json([{ from_type: 'npc_corp', from_id: 1000035, standing: 0 }]);
+  if (url.pathname === '/characters/123/roles/') return Response.json({ roles: ['Director'], roles_at_hq: ['Account_Take_5'] });
   if (url.pathname === '/characters/123/skillqueue/') return Response.json([{ queue_position: 0, skill_id: 3443, finished_level: 5 }]);
   if (url.pathname === '/characters/123/search/') return Response.json({ inventory_type: [34] });
   if (url.pathname === '/characters/123/skills/') {

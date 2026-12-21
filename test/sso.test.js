@@ -59,15 +59,16 @@ test('default EVE login requests all supported read scopes together', async (t) 
   const corpOutput = new Writable({ write(chunk, _encoding, done) {
     const link = String(chunk).match(/https:\/\/login\.eveonline\.com\/[^\s]+/)?.[0];
     if (link) {
-      const url = new URL(link);
-      const callback = new URL(url.searchParams.get('redirect_uri'));
-      callback.search = new URLSearchParams({ state: url.searchParams.get('state'), code: 'corp-code' });
+      authorization = new URL(link);
+      const callback = new URL(authorization.searchParams.get('redirect_uri'));
+      callback.search = new URLSearchParams({ state: authorization.searchParams.get('state'), code: 'corp-code' });
       queueMicrotask(() => corpInput.end(`${callback.href}\n`));
     }
     done();
   } });
   sso.config.corporationDivision = 2;
   await sso.login({ manual: true, input: corpInput, output: corpOutput });
+  assert.ok(authorization.searchParams.get('scope').split(' ').includes('esi-characters.read_corporation_roles.v1'));
   assert.deepEqual(exchange.mock.calls[1].arguments[2], [...characterScopes, ...corporationScopes]);
 });
 
