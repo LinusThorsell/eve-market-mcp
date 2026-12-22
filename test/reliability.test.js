@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { time } from '../src/config.js';
 import { compact } from '../src/detail.js';
 import { Esi } from '../src/esi.js';
@@ -158,6 +160,50 @@ test('opening a v0.7.0 database adds soak storage without dropping the queue or 
       assert.equal(soakReport(reopened, 1).task_outcomes.history.success, 1);
     } finally { reopened.close(); }
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('stdio initialization and skills-only login can start while both initialized databases have writers', (t) => {
+  const { directory, state } = setup(t);
+  const entrypoint = fileURLToPath(new URL('../src/index.js', import.meta.url));
+  const env = { ...process.env, EVE_STATE_DIR: directory, EVE_ESI_CONTACT: 'test@example.org',
+    EVE_CLIENT_ID: 'test-client', EVE_TRADE_TRACKING: 'false' };
+  const input = join(directory, 'rpc.in');
+  const output = join(directory, 'rpc.out');
+  const errors = join(directory, 'rpc.err');
+  const run = (args, data) => {
+    writeFileSync(input, data);
+    const stdin = openSync(input, 'r');
+    const stdout = openSync(output, 'w');
+    const stderr = openSync(errors, 'w');
+    let result;
+    try {
+      result = spawnSync(process.execPath, [entrypoint, ...args],
+        { env, stdio: [stdin, stdout, stderr], timeout: 5000 });
+    } finally {
+      closeSync(stdin);
+      closeSync(stdout);
+      closeSync(stderr);
+    }
+    return { status: result.status, stderr: readFileSync(errors, 'utf8') };
+  };
+  state.db.exec('BEGIN IMMEDIATE');
+  state.cacheDb.exec('BEGIN IMMEDIATE');
+  try {
+    const initialize = {
+      jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'startup-test', version: '1' } },
+    };
+    const peer = run([], `${JSON.stringify(initialize)}\n`);
+    assert.equal(peer.status, 0, peer.stderr);
+    assert.equal(JSON.parse(readFileSync(output, 'utf8')).result.serverInfo.name, 'eve-market-mcp');
+    const login = run(['login', '--manual', '--skills-only'], 'not-a-callback\n');
+    assert.equal(login.status, 1, login.stderr);
+    assert.match(login.stderr, /scope=esi-skills\.read_skills\.v1\+esi-skills\.read_skillqueue\.v1/);
+    assert.match(login.stderr, /Paste the complete EVE callback URL/);
+  } finally {
+    state.cacheDb.exec('ROLLBACK');
+    state.db.exec('ROLLBACK');
+  }
 });
 
 test('budget plans preserve cash, future fees, concentration and slots across sizes and risk profiles', () => {

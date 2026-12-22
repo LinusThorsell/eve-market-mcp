@@ -9,6 +9,23 @@ const esiConcurrency = 6;
 const backgroundConcurrency = 4;
 export const esiStartInterval = 300;
 const publicKey = (key) => key.startsWith('public:') || key.startsWith('sde:') || key.startsWith('market-index:');
+const cacheObjects = ['state', 'request_queue', 'request_permit', 'request_pace', 'static_lease', 'market_history_index',
+  'market_history_universe', 'market_history_priority'];
+const stateObjects = ['state', 'lease', 'trade_history', 'trading_observations', 'trading_event_stream',
+  'trading_events_owner_sequence', 'operations_log', 'operations_log_at'];
+
+export function isStateBusy(error) {
+  return error?.code === 'ERR_SQLITE_ERROR' && [5, 6].includes(error.errcode & 255);
+}
+
+function hasSchema(db, objects) {
+  const placeholders = objects.map(() => '?').join(', ');
+  return db.prepare(`SELECT count(*) AS count FROM sqlite_schema WHERE name IN (${placeholders})`).get(...objects).count === objects.length;
+}
+
+function hasQueueColumn(db, column) {
+  return Boolean(db.prepare("SELECT 1 FROM pragma_table_info('request_queue') WHERE name = ?").get(column));
+}
 
 function openDatabase(directory, name, synchronous) {
   const path = join(directory, name);
@@ -19,13 +36,19 @@ function openDatabase(directory, name, synchronous) {
     throw new UserError('The EVE state database must be owned by your user and have mode 0600.');
   }
   const db = new DatabaseSync(path, { timeout: 2_000 });
-  const [major, minor, patch] = db.prepare('SELECT sqlite_version() AS version').get().version.split('.').map(Number);
-  // Only enable WAL on versions with the WAL-reset corruption fix.
-  const safeWal = major > 3 || minor > 51 || (minor === 51 && patch >= 3)
-    || (minor === 50 && patch >= 7) || (minor === 44 && patch >= 6);
-  db.exec(safeWal ? `PRAGMA journal_mode = WAL; PRAGMA synchronous = ${synchronous};`
-    : 'PRAGMA journal_mode = PERSIST; PRAGMA synchronous = FULL;');
-  return db;
+  try {
+    const [major, minor, patch] = db.prepare('SELECT sqlite_version() AS version').get().version.split('.').map(Number);
+    // Only enable WAL on versions with the WAL-reset corruption fix.
+    const safeWal = major > 3 || minor > 51 || (minor === 51 && patch >= 3)
+      || (minor === 50 && patch >= 7) || (minor === 44 && patch >= 6);
+    const mode = safeWal ? 'wal' : 'persist';
+    if (db.prepare('PRAGMA journal_mode').get().journal_mode !== mode) db.exec(`PRAGMA journal_mode = ${mode};`);
+    db.exec(`PRAGMA synchronous = ${safeWal ? synchronous : 'FULL'};`);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 export class State {
@@ -38,65 +61,85 @@ export class State {
       throw new UserError('The EVE state directory must be owned by your user and have mode 0700.');
     }
     this.db = openDatabase(directory, 'state.sqlite', 'FULL');
-    this.cacheDb = openDatabase(directory, 'public-cache.sqlite', 'NORMAL');
-    this.cacheDb.exec(`
-      CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS request_queue (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, request_key TEXT NOT NULL, background INTEGER NOT NULL,
-        history INTEGER NOT NULL, expires INTEGER NOT NULL, regional INTEGER NOT NULL DEFAULT 0, queued_at INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE TABLE IF NOT EXISTS request_permit (
-        id INTEGER PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, background INTEGER NOT NULL, expires INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS request_pace (id INTEGER PRIMARY KEY, global_at INTEGER NOT NULL, history_at INTEGER NOT NULL);
-      INSERT OR IGNORE INTO request_pace VALUES (1, 0, 0);
-      CREATE TABLE IF NOT EXISTS static_lease (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS market_history_index (
-        region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, expires INTEGER NOT NULL, fresh_until INTEGER NOT NULL,
-        status TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (region_id, type_id)
-      );
-      CREATE TABLE IF NOT EXISTS market_history_universe (
-        region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, priority REAL NOT NULL, PRIMARY KEY (region_id, type_id)
-      );
-      CREATE TABLE IF NOT EXISTS market_history_priority (
-        region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, weight INTEGER NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (region_id, type_id)
-      );
-    `);
-    if (!this.cacheDb.prepare("SELECT 1 FROM pragma_table_info('request_queue') WHERE name = 'regional'").get()) {
-      this.transaction(() => {
-        if (!this.cacheDb.prepare("SELECT 1 FROM pragma_table_info('request_queue') WHERE name = 'regional'").get()) {
-          this.cacheDb.exec('ALTER TABLE request_queue ADD COLUMN regional INTEGER NOT NULL DEFAULT 0');
-        }
-      }, this.cacheDb);
+    try {
+      this.cacheDb = openDatabase(directory, 'public-cache.sqlite', 'NORMAL');
+      this.db.exec('PRAGMA secure_delete = ON;');
+      this.initializeCache();
+      this.initializeState();
+    } catch (error) {
+      this.cacheDb?.close();
+      this.db.close();
+      throw error;
     }
-    if (!this.cacheDb.prepare("SELECT 1 FROM pragma_table_info('request_queue') WHERE name = 'queued_at'").get()) {
-      this.transaction(() => {
-        if (!this.cacheDb.prepare("SELECT 1 FROM pragma_table_info('request_queue') WHERE name = 'queued_at'").get()) {
-          this.cacheDb.exec('ALTER TABLE request_queue ADD COLUMN queued_at INTEGER NOT NULL DEFAULT 0');
-        }
-      }, this.cacheDb);
-    }
-    this.db.exec(`
-      PRAGMA secure_delete = ON;
-      CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS lease (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
-      INSERT OR IGNORE INTO lease VALUES (1, '', 0);
-      CREATE TABLE IF NOT EXISTS trade_history (
-        owner TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL,
-        PRIMARY KEY (owner, kind, id)
-      );
-      CREATE INDEX IF NOT EXISTS trading_observations ON trade_history(kind)
-        WHERE kind IN ('competition', 'portfolio_snapshot', 'inventory_observation', 'quote_observation');
-      CREATE TABLE IF NOT EXISTS trading_event_stream (
-        sequence INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, event_id TEXT NOT NULL,
-        observed_at TEXT NOT NULL, value TEXT NOT NULL, UNIQUE (owner, event_id)
-      );
-      CREATE INDEX IF NOT EXISTS trading_events_owner_sequence ON trading_event_stream(owner, sequence);
-      CREATE TABLE IF NOT EXISTS operations_log (at INTEGER NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS operations_log_at ON operations_log(at);
-    `);
+  }
+
+  initializeCache() {
+    const ready = () => hasSchema(this.cacheDb, cacheObjects)
+      && hasQueueColumn(this.cacheDb, 'regional') && hasQueueColumn(this.cacheDb, 'queued_at')
+      && this.cacheDb.prepare('SELECT 1 FROM request_pace WHERE id = 1').get();
+    if (ready()) return;
+    this.transaction(() => {
+      if (ready()) return;
+      this.cacheDb.exec(`
+        CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS request_queue (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, request_key TEXT NOT NULL, background INTEGER NOT NULL,
+          history INTEGER NOT NULL, expires INTEGER NOT NULL, regional INTEGER NOT NULL DEFAULT 0, queued_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS request_permit (
+          id INTEGER PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, background INTEGER NOT NULL, expires INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS request_pace (id INTEGER PRIMARY KEY, global_at INTEGER NOT NULL, history_at INTEGER NOT NULL);
+        INSERT OR IGNORE INTO request_pace VALUES (1, 0, 0);
+        CREATE TABLE IF NOT EXISTS static_lease (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS market_history_index (
+          region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, expires INTEGER NOT NULL, fresh_until INTEGER NOT NULL,
+          status TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (region_id, type_id)
+        );
+        CREATE TABLE IF NOT EXISTS market_history_universe (
+          region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, priority REAL NOT NULL, PRIMARY KEY (region_id, type_id)
+        );
+        CREATE TABLE IF NOT EXISTS market_history_priority (
+          region_id INTEGER NOT NULL, type_id INTEGER NOT NULL, weight INTEGER NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (region_id, type_id)
+        );
+      `);
+      if (!hasQueueColumn(this.cacheDb, 'regional')) this.cacheDb.exec('ALTER TABLE request_queue ADD COLUMN regional INTEGER NOT NULL DEFAULT 0');
+      if (!hasQueueColumn(this.cacheDb, 'queued_at')) this.cacheDb.exec('ALTER TABLE request_queue ADD COLUMN queued_at INTEGER NOT NULL DEFAULT 0');
+    }, this.cacheDb);
+  }
+
+  initializeState() {
+    const ready = () => hasSchema(this.db, stateObjects) && this.db.prepare('SELECT 1 FROM lease WHERE id = 1').get();
+    if (ready()) return;
+    this.transaction(() => {
+      if (ready()) return;
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS lease (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL);
+        INSERT OR IGNORE INTO lease VALUES (1, '', 0);
+        CREATE TABLE IF NOT EXISTS trade_history (
+          owner TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL,
+          PRIMARY KEY (owner, kind, id)
+        );
+        CREATE INDEX IF NOT EXISTS trading_observations ON trade_history(kind)
+          WHERE kind IN ('competition', 'portfolio_snapshot', 'inventory_observation', 'quote_observation');
+        CREATE TABLE IF NOT EXISTS trading_event_stream (
+          sequence INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, event_id TEXT NOT NULL,
+          observed_at TEXT NOT NULL, value TEXT NOT NULL, UNIQUE (owner, event_id)
+        );
+        CREATE INDEX IF NOT EXISTS trading_events_owner_sequence ON trading_event_stream(owner, sequence);
+        CREATE TABLE IF NOT EXISTS operations_log (at INTEGER NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS operations_log_at ON operations_log(at);
+      `);
+    });
+  }
+
+  pruneExpiredState(now) {
+    const cutoff = now - 30 * time.day;
+    if (this.regionalActive(now)) return;
     for (const db of [this.db, this.cacheDb]) {
-      db.prepare('DELETE FROM state WHERE expires > 0 AND expires < ?').run(Date.now() - 30 * time.day);
+      if (!db.prepare('SELECT 1 FROM state WHERE expires > 0 AND expires < ? LIMIT 1').get(cutoff)) continue;
+      db.prepare('DELETE FROM state WHERE rowid IN (SELECT rowid FROM state WHERE expires > 0 AND expires < ? LIMIT 250)').run(cutoff);
     }
   }
 
@@ -534,8 +577,13 @@ export class State {
     const deadline = Date.now() + 15 * time.second;
     while (true) {
       const now = Date.now();
-      if (acquire.run(owner, now + time.minute, now).changes) break;
-      if (now >= deadline) throw new UserError('Another state operation is still in progress.', { code: 'STATE_BUSY', retryAt: now + time.second });
+      try {
+        if (acquire.run(owner, now + time.minute, now).changes) break;
+      } catch (error) {
+        if (!isStateBusy(error)) throw error;
+      }
+      if (Date.now() >= deadline) throw new UserError('Another state operation is still in progress.',
+        { code: 'STATE_BUSY', retryAt: Date.now() + time.second });
       await sleep(100);
     }
     try {

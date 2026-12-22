@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -12,7 +13,7 @@ import { Portfolio } from './portfolio.js';
 import { Scanner } from './scanner.js';
 import { Sso } from './sso.js';
 import { StaticData } from './static-data.js';
-import { State } from './state.js';
+import { isStateBusy, State } from './state.js';
 import { profitability } from './trade-math.js';
 import { compact, compactReview } from './detail.js';
 import { TradingEvents } from './trading-events.js';
@@ -46,6 +47,11 @@ const walletSelection = {
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const metrics = new Metrics();
 
+function stateError(error) {
+  return isStateBusy(error) ? new UserError('The EVE state database is temporarily locked. Try again shortly.',
+    { code: 'STATE_BUSY', retryAt: Date.now() + time.second }) : error;
+}
+
 function addTool(server, name, description, inputSchema, handle) {
   server.registerTool(name, { description, inputSchema, annotations }, (input) => metrics.measureTool(name, async () => {
     try {
@@ -55,7 +61,8 @@ function addTool(server, name, description, inputSchema, handle) {
       metrics.responseSize(name, input.detail ?? 'standard', Buffer.byteLength(text));
       metrics.record('tool_serialization', serializationStarted);
       return { content: [{ type: 'text', text }], structuredContent: data };
-    } catch (error) {
+    } catch (failure) {
+      const error = stateError(failure);
       const traceId = randomUUID();
       if (!(error instanceof UserError)) console.error(`${name} failed (${error.name}, trace ${traceId}).`);
       const message = error instanceof UserError ? error.message : 'The EVE tool failed locally.';
@@ -312,7 +319,14 @@ async function main() {
     throw new UserError('Use --skills-only by itself or with --manual.');
   }
   const settings = config();
-  const store = new State(settings.directory, metrics);
+  let store;
+  try {
+    store = new State(settings.directory, metrics);
+  } catch (error) {
+    if (!isStateBusy(error)) throw error;
+    await sleep(250);
+    store = new State(settings.directory, metrics);
+  }
   const sso = new Sso(settings, store);
   if (command === 'login' || command === 'logout') {
     try {
@@ -359,8 +373,10 @@ async function main() {
       if (!store.get('operations:started_at')) store.set('operations:started_at', Date.now());
       store.recordOperation('worker_started', {});
     });
-    const report = (operation, error) => console.error(JSON.stringify({ operation,
-      error_code: error instanceof UserError ? error.code : 'INTERNAL_ERROR', trace_id: randomUUID() }));
+    const report = (operation, failure) => {
+      const error = stateError(failure);
+      console.error(JSON.stringify({ operation, error_code: error instanceof UserError ? error.code : 'INTERNAL_ERROR', trace_id: randomUUID() }));
+    };
     const tick = () => {
       try {
         const now = Date.now();
@@ -371,6 +387,7 @@ async function main() {
         if (now - sampled >= time.minute) {
           sampleWorker(store, settings.marketRegions, sampled, now);
           sampled = now;
+          store.pruneExpiredState(now);
         }
         market.regional.maintain();
         maintenance ??= scanner.index.maintain(settings.marketRegions).catch((error) => report('history_maintenance', error))
@@ -384,10 +401,20 @@ async function main() {
   }
   const server = createServer({ market, character, wallet, portfolio, scanner, universe, sso, esi, store, profiles, regions: settings.marketRegions });
   await server.connect(new StdioServerTransport());
-  if (settings.trackTrades && process.env.EVE_DEDICATED_WORKER !== 'true') new TradeTracking(wallet, market, store, portfolio, profiles).start();
+  if (process.env.EVE_DEDICATED_WORKER !== 'true') {
+    setInterval(() => {
+      try { store.pruneExpiredState(Date.now()); }
+      catch (error) {
+        if (!isStateBusy(error)) console.error(`Expired cache cleanup failed (${error.name}).`);
+      }
+    }, time.minute).unref();
+    if (settings.trackTrades) new TradeTracking(wallet, market, store, portfolio, profiles).start();
+  }
 }
 
-main().catch((error) => {
-  console.error(error instanceof UserError ? error.message : `EVE Market MCP failed to start (${error.name}).`);
+main().catch((failure) => {
+  const error = stateError(failure);
+  const code = error.code && /^[A-Z0-9_]+$/.test(error.code) ? error.code : error.name;
+  console.error(error instanceof UserError ? `${error.message} [${code}]` : `EVE Market MCP failed to start (${code}).`);
   process.exitCode = 1;
 });
