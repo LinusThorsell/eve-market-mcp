@@ -143,7 +143,9 @@ Try asking “Show Tritanium bids and asks at Jita 4-4, compare with the last 14
 
 ## Upgrade an existing EVE login
 
-Add the missing [EVE application permissions](#eve-application-permissions) and run the standard login for each character you use. `eve_list_characters` shows your saved characters and scopes. Private tools accept `character_id` and default to the most recently authorized character.
+Add the missing [EVE application permissions](#eve-application-permissions) and run the standard login for each character you use for trading. `eve_list_characters` shows your saved characters and scopes. Private tools accept `character_id` and use the saved default when it is omitted. Standard login selects the newly authorized trader as the default.
+
+To add an alt for skills and training only, run `docker exec -it eve-market-mcp eve-market login --skills-only` for each alt, or `npm run login -- --skills-only` for local stdio. This login requests only the skills and skill queue scopes and keeps your saved default character. Use `eve_list_characters` to find the alt’s ID and pass it to `eve_character_skills` or `eve_skill_queue`. Set `all_characters: true` on `eve_skill_queue` to see queues across all eligible characters.
 
 For Docker, rebuild with `docker build -t eve-market-mcp .` and recreate the container using the same `.env.docker` file and `eve-market-state` volume. Then run:
 

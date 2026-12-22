@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { Writable } from 'node:stream';
 import { createRemoteJWKSet, customFetch, jwtVerify } from 'jose';
-import { characterScopes, corporationScopes, scope, time, UserError } from './config.js';
+import { characterScopes, corporationScopes, queueScope, scope, skillsScope, time, UserError } from './config.js';
 
 const origin = 'https://login.eveonline.com';
 const loginCommand = 'Run the EVE login command to authorize your character.';
@@ -95,7 +95,7 @@ export class Sso {
     }));
   }
 
-  async exchange(parameters, current, expectedScopes = current?.scopes || [scope]) {
+  async exchange(parameters, current, expectedScopes = current?.scopes || [scope], { keepDefault = false } = {}) {
     const blockedUntil = this.store.get('guard:sso') || 0;
     if (blockedUntil > Date.now()) {
       throw new UserError(`EVE SSO is paused until ${new Date(blockedUntil).toISOString()}.`);
@@ -147,11 +147,14 @@ export class Sso {
       throw new UserError('Could not verify the EVE SSO response. Check the app registration and requested scopes.');
     }
     const saved = { ...identity, clientId: this.config.clientId, accessToken: tokens.access_token, refreshToken };
+    let makeActive = false;
     if (!current) {
       const previous = this.store.get('character');
-      if (previous?.id && previous.clientId === saved.clientId && previous.id !== saved.id) this.saveSession(previous);
+      const hadDefault = previous?.id && previous.clientId === saved.clientId;
+      if (hadDefault && previous.id !== saved.id) this.saveSession(previous);
+      makeActive = !keepDefault || !hadDefault || previous.revoked;
     }
-    this.saveSession(saved, !current);
+    this.saveSession(saved, makeActive);
     return saved;
   }
 
@@ -173,12 +176,13 @@ export class Sso {
     });
   }
 
-  async login({ manual = false, corporation = false, input, output } = {}) {
+  async login({ manual = false, corporation = false, skillsOnly = false, input, output } = {}) {
     if (!this.config.clientId) throw new UserError('Set EVE_CLIENT_ID in .env to the Client ID from CCP.');
     const callback = new URL(`http://127.0.0.1:${this.config.port}/callback`);
     const state = randomBytes(32).toString('base64url');
     const verifier = randomBytes(32).toString('base64url');
-    const scopes = corporation || this.config.corporationDivision ? [...characterScopes, ...corporationScopes] : characterScopes;
+    const scopes = skillsOnly ? [skillsScope, queueScope]
+      : corporation || this.config.corporationDivision ? [...characterScopes, ...corporationScopes] : characterScopes;
     const authorize = new URL(`${origin}/v2/oauth/authorize`);
     authorize.search = new URLSearchParams({
       response_type: 'code', client_id: this.config.clientId, redirect_uri: callback.href,
@@ -188,7 +192,7 @@ export class Sso {
     const code = manual ? await manualCode(callback, authorize, state, input, output) : await browserCode(callback, authorize, state);
     return this.store.exclusive(() => this.exchange({
       grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: callback.href,
-    }, null, scopes));
+    }, null, scopes, { keepDefault: skillsOnly }));
   }
 }
 
@@ -220,7 +224,7 @@ export async function manualCode(callback, authorize, state, input = process.std
     reader.close();
   }, 5 * time.minute);
   try {
-    output.write(`Open this URL in your browser and choose your trading character:\n${authorize.href}\n`);
+    output.write(`Open this URL in your browser and choose the character to authorize:\n${authorize.href}\n`);
     output.write('After EVE redirects to 127.0.0.1, paste the complete address from your browser here and press Enter. Input is hidden.\n');
     for await (const line of reader) {
       let url;

@@ -1,4 +1,4 @@
-import { assetsScope, compatibilityDate, corporationAssetsScope, corporationRolesScope, queueScope, skillsScope, standingsScope, time, UserError, version, walletScope } from './config.js';
+import { assetsScope, compatibilityDate, corporationAssetsScope, corporationRolesScope, queueScope, scope, skillsScope, standingsScope, time, UserError, version, walletScope } from './config.js';
 import { inventoryBasis, orderHistoryOwner, reconcile, walletLabel } from './wallet.js';
 import { reserveListingBasis } from './ledger.js';
 
@@ -154,19 +154,20 @@ export class Character {
   }
 
   async skills({ trade_only = false, skill_id, character_id, limit = 30, offset = 0 }) {
-    const { id, name } = this.sso.session(skillsScope, character_id);
+    const { id, name, scopes } = this.sso.session(skillsScope, character_id);
     const { data, freshness } = await this.fetchSkills(id);
-    const orders = await this.market.characterOrders({ id }, false);
-    const capacity = marketSlots(data.skills);
+    const orders = scopes.includes(scope) ? await this.market.characterOrders({ id }, false) : null;
+    const capacity = orders ? marketSlots(data.skills) : null;
     const matches = data.skills.filter((skill) => (skill_id === undefined || skill_id === skill.skill_id)
       && (!trade_only || tradeSkills.has(skill.skill_id))).sort((a, b) => a.skill_id - b.skill_id);
     const visible = matches.slice(offset, offset + limit);
     const { names, error } = await this.universe.itemNames(visible.map((row) => row.skill_id).filter((typeId) => !tradeSkills.has(typeId)));
     return {
       character: { id, name }, freshness, total_skill_points: data.total_sp, unallocated_skill_points: data.unallocated_sp ?? 0,
-      fees_at_neutral_standings: tradingFees(data.skills),
-      market_order_slots: { used: orders.data.length, maximum: capacity, available: Math.max(0, capacity - orders.data.length), freshness: orders.freshness },
-      fee_note: 'Sales tax and relist discounts use active skills. The NPC broker rate shown uses zero faction and corporation standings. Upwell fees depend on the structure.',
+      fees_at_neutral_standings: orders ? tradingFees(data.skills) : null,
+      market_order_slots: orders ? { used: orders.data.length, maximum: capacity,
+        available: Math.max(0, capacity - orders.data.length), freshness: orders.freshness } : null,
+      fee_note: orders ? 'Sales tax and relist discounts use active skills. The NPC broker rate shown uses zero faction and corporation standings. Upwell fees depend on the structure.' : null,
       total_matching_skills: matches.length,
       next_offset: offset + limit < matches.length ? offset + limit : null,
       name_lookup_error: error,

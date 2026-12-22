@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { characterScopes, compatibilityDate, corporationRolesScope, corporationScopes, corporationWalletScope, time, version } from '../src/config.js';
+import { characterScopes, compatibilityDate, corporationRolesScope, corporationScopes, corporationWalletScope, queueScope, skillsScope, time, version } from '../src/config.js';
 import { State } from '../src/state.js';
 import { summarizeHistory } from '../src/market-intelligence.js';
 
@@ -310,6 +310,28 @@ test('discovers and invokes all tools over the real stdio MCP transport', (t) =>
   const briefBytes = Buffer.byteLength(JSON.stringify(resultAt(52)));
   assert.ok(briefBytes < 15_000);
   if (process.env.EVE_MCP_REPORT) console.log({ sizes, brief_bytes: briefBytes });
+
+  const altStore = new State(directory);
+  try {
+    altStore.set(`auth:${clientId}:321`, { id: '321', name: 'Skill Pilot', clientId, scopes: [skillsScope, queueScope],
+      accessToken: 'simulated-alt-token', exp: Date.now() + time.hour });
+  } finally { altStore.close(); }
+  const altReplies = run([requests[0], requests[1],
+    tool('eve_list_characters', { include_corporation_roles: false }),
+    tool('eve_character_skills', { character_id: '321' }), tool('eve_skill_queue', { character_id: '321' }),
+    tool('eve_character_orders', { character_id: '321', wallet: 'personal' }),
+    tool('eve_wallet_balance', { character_id: '321', wallet_division: 2 }),
+    tool('eve_character_assets', { character_id: '321', wallet: 'personal' }),
+  ]);
+  const characters = altReplies.get(2).result.structuredContent.characters;
+  assert.equal(characters.find(({ active }) => active).id, '123');
+  assert.deepEqual(characters.find(({ id }) => id === '321').scopes, [skillsScope, queueScope]);
+  const altSkills = altReplies.get(3).result.structuredContent;
+  assert.equal(altSkills.total_skill_points, 15_000);
+  assert.equal(altSkills.market_order_slots, null);
+  assert.equal(altSkills.fees_at_neutral_standings, null);
+  assert.equal(altReplies.get(4).result.structuredContent.queues[0].queue[0].finished_level, 2);
+  for (const id of [5, 6, 7]) assert.equal(altReplies.get(id).result.structuredContent.error_code, 'MISSING_PERMISSION');
 
   const errorAt = (reply, code) => {
     assert.equal(reply.result.isError, true);

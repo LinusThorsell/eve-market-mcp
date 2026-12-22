@@ -87,6 +87,13 @@ globalThis.fetch = async (url, options) => {
     const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
     return Response.json([{ date: yesterday, order_count: 7, volume: type === '35' ? 10000 : 200, average: type === '35' ? 16 : 4.7 }]);
   }
+  if (options.headers.Authorization === 'Bearer simulated-alt-token') {
+    if (url.pathname === '/characters/321/skills/') return Response.json({ total_sp: 15_000, skills: [
+      { skill_id: 3443, active_skill_level: 1, trained_skill_level: 1, skillpoints_in_skill: 250 },
+    ] });
+    if (url.pathname === '/characters/321/skillqueue/') return Response.json([{ queue_position: 0, skill_id: 3443, finished_level: 2 }]);
+    assert.fail(`Unexpected endpoint for skills-only character: ${url.pathname}`);
+  }
   assert.equal(options.headers.Authorization, 'Bearer simulated-esi-token');
   if (url.pathname === '/corporations/90000001/assets/') {
     assert.equal(url.searchParams.get('page'), '1');

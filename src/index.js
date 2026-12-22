@@ -125,7 +125,7 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
     broker_fee_percent: rate.optional().describe('All-in broker rate in percentage points, e.g. 2 for 2%.'),
   }, async (input) => compact('reviews', await portfolio.reviewOrders({ ...input,
     include_market_history: input.include_market_history ?? input.detail === 'full' }), input.detail));
-  addTool(server, 'eve_character_skills', 'Read the authorized character’s trained and active skill levels. Includes the sales tax, NPC broker rate at neutral standings, and relist discount based on active skills.', {
+  addTool(server, 'eve_character_skills', 'Read the authorized character’s trained and active skill levels. Trading fee estimates and order slots are included for characters who granted market-order access.', {
     trade_only: z.boolean().optional().describe('Show fee and market-order capacity skills.'), character_id: characterId,
     skill_id: id.optional().describe('Specific skill type ID.'),
     limit: z.int().min(1).max(50).optional().describe('Maximum displayed skills. Defaults to 30.'),
@@ -302,10 +302,14 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
 async function main() {
   const [command, ...args] = process.argv.slice(2);
   // Accept the previous opt-in flag in existing launch scripts.
-  const loginFlags = ['--manual', '--with-skills-and-assets', '--corporation'];
+  const loginFlags = ['--manual', '--with-skills-and-assets', '--corporation', '--skills-only'];
   if ((command && !['login', 'logout', 'worker'].includes(command)) || (args.length && command !== 'login')
       || args.some((arg) => !loginFlags.includes(arg)) || new Set(args).size !== args.length) {
-    throw new UserError('Use npm start, npm run login with optional --manual and --corporation flags, or npm run logout.');
+    throw new UserError('Use npm start, npm run login with optional --manual, --corporation or --skills-only flags, or npm run logout.');
+  }
+  const skillsOnly = args.includes('--skills-only');
+  if (skillsOnly && (args.includes('--corporation') || args.includes('--with-skills-and-assets'))) {
+    throw new UserError('Use --skills-only by itself or with --manual.');
   }
   const settings = config();
   const store = new State(settings.directory, metrics);
@@ -313,8 +317,9 @@ async function main() {
   if (command === 'login' || command === 'logout') {
     try {
       if (command === 'login') {
-        const character = await sso.login({ manual: args.includes('--manual'), corporation: args.includes('--corporation') });
-        console.error(`Authorized ${character.name || character.id} for reading EVE trading data.`);
+        const character = await sso.login({ manual: args.includes('--manual'), corporation: args.includes('--corporation'), skillsOnly });
+        const access = skillsOnly ? 'skills and the training queue' : 'EVE trading data';
+        console.error(`Authorized ${character.name || character.id} for reading ${access}.`);
       } else {
         await store.exclusive(() => store.clearCharacter());
         console.error('Removed saved EVE authorization and private character data.');

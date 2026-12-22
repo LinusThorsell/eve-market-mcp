@@ -73,6 +73,44 @@ test('default EVE login requests all supported read scopes together', async (t) 
   assert.deepEqual(exchange.mock.calls[1].arguments[2], [...characterScopes, ...corporationScopes]);
 });
 
+test('skills-only login requests private skills and queue scopes and keeps the existing trading character active', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'eve-mcp-alt-login-'));
+  const store = new State(directory);
+  t.after(() => {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const clientId = 'test-client';
+  const trading = { id: '123', name: 'Trader', clientId, scopes: [...characterScopes, ...corporationScopes] };
+  store.set('character', trading);
+  const sso = new Sso({ clientId, port: 8765, corporationDivision: 5 }, store, async () =>
+    Response.json({ access_token: 'alt-access', refresh_token: 'alt-refresh' }));
+  const grants = [skillsScope, queueScope];
+  const verify = t.mock.method(sso, 'verify', async (token, expectedScopes) => {
+    assert.equal(token, 'alt-access');
+    assert.deepEqual(expectedScopes, grants);
+    return { id: '456', name: 'Skill Pilot', scopes: grants, exp: Date.now() + 60_000 };
+  });
+  const input = new PassThrough();
+  const output = new Writable({ write(chunk, _encoding, done) {
+    const link = String(chunk).match(/https:\/\/login\.eveonline\.com\/[^\s]+/)?.[0];
+    if (link) {
+      const authorize = new URL(link);
+      assert.deepEqual(authorize.searchParams.get('scope').split(' '), grants);
+      const callback = new URL(authorize.searchParams.get('redirect_uri'));
+      callback.search = new URLSearchParams({ state: authorize.searchParams.get('state'), code: 'alt-code' });
+      queueMicrotask(() => input.end(`${callback.href}\n`));
+    }
+    done();
+  } });
+  const saved = await sso.login({ manual: true, skillsOnly: true, input, output });
+  assert.equal(verify.mock.calls.length, 1);
+  assert.equal(saved.id, '456');
+  assert.deepEqual(sso.session(scope), trading);
+  assert.equal(sso.session(skillsScope, '456').name, 'Skill Pilot');
+  assert.throws(() => sso.session(scope, '456'), { code: 'MISSING_PERMISSION' });
+});
+
 test('verifies a refreshed EVE token and saves a rotated refresh token before use', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'eve-mcp-sso-'));
   const store = new State(directory);
