@@ -11,6 +11,8 @@ const retention = time.day;
 const lease = 45 * time.second;
 const checkpoint = 4 * time.second;
 const maxAttempts = 4;
+const initialPagePace = 500;
+const minimumPagePace = 340;
 const iso = (ms) => new Date(ms).toISOString();
 const percentile = (samples, fraction) => samples.length
   ? Math.round([...samples].sort((a, b) => a - b)[Math.ceil(samples.length * fraction) - 1]) : null;
@@ -154,7 +156,8 @@ export class RegionalSnapshots {
   }
 
   scheduleRetry(region, job) {
-    if (this.retries.has(region) || job.error?.retryable === false || (job.attempt ?? 1) >= maxAttempts) return;
+    if (this.retries.has(region) || job.error?.retryable === false) return;
+    if ((job.attempt ?? 1) >= maxAttempts && job.error?.error_code !== 'ESI_SNAPSHOT_WINDOW') return;
     const guard = this.store.get('guard:esi');
     if (guard?.until === null) return;
     const at = Math.max(Date.now() + time.second, job.retry_at ?? 0, job.lease_until ?? 0,
@@ -182,12 +185,16 @@ export class RegionalSnapshots {
       const guard = this.store.get('guard:esi');
       if (guard?.until === null || guard?.until > now) return null;
       if (this.store.get('market-scan:active')?.until > now) return null;
+      const deferred = previous?.error?.error_code === 'ESI_SNAPSHOT_WINDOW';
+      const pace = previous?.pace_per_page_ms ?? initialPagePace;
+      // Lower an estimate that blocked admission. Page deadlines still enforce the ESI cache boundary.
+      const nextPace = deferred ? Math.min(initialPagePace, Math.max(minimumPagePace, Math.round(pace * .75))) : pace;
+      const continuing = automatic && previous?.state !== 'ready' && !previous?.restart_cycle_at && !deferred;
       const next = { id: randomUUID(), state: 'collecting', started_at: iso(now), last_progress_at: iso(now),
         pages_completed: 0, pages_total: null, lease_until: now + lease,
         failures: previous?.failures ?? 0, last_failure: previous?.last_failure ?? previous?.error ?? null,
         consecutive_failures: previous?.consecutive_failures ?? 0, consecutive_successes: previous?.consecutive_successes ?? 0,
-        pace_per_page_ms: previous?.pace_per_page_ms ?? 500,
-        attempt: automatic && previous?.state !== 'ready' && !previous?.restart_cycle_at ? (previous?.attempt ?? 0) + 1 : 1 };
+        pace_per_page_ms: nextPace, attempt: continuing ? (previous?.attempt ?? 0) + 1 : 1 };
       if (previous?.state === 'collecting' && previous.lease_until <= now) {
         recordTask(this.store, 'regional', Date.parse(previous.started_at) || now,
           { outcome: 'recovered', region_id: region, error_code: 'SCAN_LEASE_EXPIRED', pages: previous.pages_completed });
@@ -226,7 +233,7 @@ export class RegionalSnapshots {
         job.page_request_samples = (job.page_request_samples ?? 0) + 1;
       };
       const estimate = (total) => {
-        job.estimated_ms = (total - 1) * Math.max(340, job.pace_per_page_ms) + this.margin;
+        job.estimated_ms = (total - 1) * Math.max(minimumPagePace, job.pace_per_page_ms) + this.margin;
         return job.estimated_ms;
       };
       const observe = () => {
@@ -297,7 +304,6 @@ export class RegionalSnapshots {
         return complete;
       } catch (error) {
         observe();
-        learn();
         const deferred = error.code === 'ESI_SNAPSHOT_WINDOW';
         if (!deferred) job.page_failures ??= 1;
         const restartCycle = job.attempt >= maxAttempts && !deferred;

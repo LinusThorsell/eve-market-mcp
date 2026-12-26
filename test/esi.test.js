@@ -553,6 +553,38 @@ test('collects 427 Forge pages and completes three scheduled refreshes with fore
   }
 });
 
+test('a persisted overestimate does not block a full regional cache window', async (t) => {
+  const { state, peer } = fixture(t);
+  const region = 10000002;
+  const pages = 426;
+  const boundary = start + 5 * time.minute;
+  state.set(`market-scan:job:${region}`, {
+    id: 'previous-deferred-job', state: 'failed', pace_per_page_ms: 827, attempt: 15, retry_at: start,
+    error: { error_code: 'ESI_SNAPSHOT_WINDOW', retryable: true },
+  }, start + time.day);
+  let requests = 0;
+  const esi = new Esi({ userAgent: contact }, state, null, async (url) => {
+    requests++;
+    t.mock.timers.tick(esiStartInterval);
+    return Response.json([{ order_id: Number(url.searchParams.get('page')), type_id: 34 }], {
+      headers: { 'X-Pages': pages, 'Last-Modified': new Date(start).toUTCString(), Expires: new Date(boundary).toUTCString() },
+    });
+  });
+  const market = new Market(esi, null, null, state, { scheduledRegions: [region] });
+  t.after(() => { for (const timer of market.regional.retries.values()) clearTimeout(timer); });
+  market.regional.maintain();
+  const snapshot = await market.regional.jobs.get(region);
+  assert.equal(snapshot?.data.length, pages);
+  assert.equal(snapshot.freshness.expires_at, new Date(boundary).toISOString());
+  assert.equal(market.scanStatus(region).snapshot_stale, false);
+
+  const other = new Market(esi, null, null, peer);
+  const book = await other.regionBook(34, region);
+  assert.equal(book.snapshot_id, snapshot.snapshot_id);
+  assert.equal(book.data.length, pages);
+  assert.equal(requests, pages);
+});
+
 test('a late regional start waits for the cache boundary and automatically retries after the deadline', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
   const directory = mkdtempSync(join(tmpdir(), 'eve-mcp-retry-'));
