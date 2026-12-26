@@ -10,12 +10,20 @@ fail() {
   exit 1
 }
 
+if (( $# != 0 )) && [[ $# != 2 || $1 != --network || -z $2 ]]; then
+  fail "Usage: $0 [--network NAME]"
+fi
+
 [[ -r "$env_file" ]] || fail "Could not read $env_file in $PWD."
 exec 9>.docker-update.lock
 flock -n 9 || fail "Could not lock this checkout for a Docker update. Check that flock is installed and no update is running."
 
 old_id=$(docker container inspect --format '{{.Id}}' "$name")
 old_running=$(docker container inspect --format '{{.State.Running}}' "$old_id")
+network=$(docker container inspect --format '{{.HostConfig.NetworkMode}}' "$old_id")
+network_args=()
+if (( $# )); then network=$2; fi
+if [[ -n "$network" && "$network" != default ]]; then network_args=(--network "$network"); fi
 mount=$(docker container inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/eve-market"}}{{.Type}}{{"\t"}}{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{"\t"}}{{.RW}}{{end}}{{end}}' "$old_id")
 IFS=$'\t' read -r mount_type mount_source mount_writable <<<"$mount"
 [[ ( "$mount_type" == bind || "$mount_type" == volume ) && -n "$mount_source" && "$mount_writable" == true ]] ||
@@ -81,7 +89,7 @@ docker run --rm --entrypoint node "$image_id" --input-type=module -e '
 timestamp=$(date -u +%Y%m%dT%H%M%SZ)
 backup="$name-old-$timestamp-${old_id:0:12}"
 candidate_id=$(docker create --init --name "$name-update-$timestamp-$$" --restart "${restart:-no}" \
-  --env-file "$env_file" --mount "$mount_arg" "${log_args[@]}" "$image_id")
+  --env-file "$env_file" --mount "$mount_arg" "${network_args[@]}" "${log_args[@]}" "$image_id")
 
 rollout_started=true
 if [[ "$old_running" == true ]]; then

@@ -21,6 +21,7 @@ import { TradingWorkflow } from './trading-workflow.js';
 import { TradingScope, tradingProfiles } from './trading-scope.js';
 import { TradeTracking } from './tracking.js';
 import { Universe } from './universe.js';
+import { ValkeyHotPath } from './valkey.js';
 import { Wallet } from './wallet.js';
 
 const id = z.int().positive().max(2147483647);
@@ -228,14 +229,22 @@ function createServer({ market, character, wallet, portfolio, scanner, universe,
   }, async (input) => compact('allocation', await workflow.allocate(input), input.detail));
   addTool(server, 'eve_health', 'Read local diagnostics, worker heartbeat and optional persisted soak measurements. Collects no upstream data.', {
     soak_hours: z.int().min(1).max(168).optional().describe('Include an operational report for the last 1 to 168 hours.'),
-  }, ({ soak_hours }) => {
+  }, async ({ soak_hours }) => {
     const guard = store.get('guard:esi');
+    let queues = null;
+    let hotPathStatus = 'reachable';
+    try { queues = await esi.scheduler.queueLengths(Date.now()); }
+    catch (error) {
+      if (error.code !== 'ESI_CACHE_UNAVAILABLE') throw error;
+      hotPathStatus = 'unavailable';
+    }
     return { version, revision: process.env.EVE_MCP_REVISION || null, esi_compatibility_date: compatibilityDate,
       uptime_seconds: Math.floor(process.uptime()), database_status: store.db.prepare('SELECT 1').get() ? 'reachable' : 'unavailable',
       database_modes: store.databaseModes(), database_bytes: store.databaseSizes(),
       static_data_source: 'CCP Static Data /tranquility/latest/', static_data_release: universe.staticData.release ?? null,
       authenticated_character_count: sso.characters().filter((saved) => !saved.reauthorization_required).length,
-      queues: store.queueLengths(Date.now()), regional_jobs: store.regionalJobIds().map((id) => market.scanStatus(id)),
+      market_cache: { backend: esi.hotPath ? 'valkey' : 'sqlite', status: hotPathStatus },
+      queues, regional_jobs: store.regionalJobIds().map((id) => market.scanStatus(id)),
       market_intelligence: [...new Set([...store.marketIndexRegions(), ...store.regionalJobIds()])].map((id) => scanner.index.status(id)),
       latest_scan_rejections: scanner.lastRejections ?? null,
       market_maintenance: store.getFresh('market-maintenance:heartbeat', Date.now()) ?? null,
@@ -343,7 +352,8 @@ async function main() {
     }
     return;
   }
-  const esi = new Esi(settings, store, sso, fetch, metrics);
+  const hotPath = settings.valkeyUrl ? new ValkeyHotPath(settings.valkeyUrl, metrics) : null;
+  const esi = new Esi(settings, store, sso, fetch, metrics, hotPath);
   const universe = new Universe(esi, sso, new StaticData(settings, store, fetch, metrics));
   const market = new Market(esi, sso, universe, store, {
     margin: settings.snapshotMargin, scheduledRegions: settings.marketRegions,
@@ -360,6 +370,7 @@ async function main() {
   setInterval(flushOperations, 30 * time.second).unref();
   process.once('beforeExit', flushOperations);
   const stop = () => {
+    hotPath?.close();
     flushOperations();
     process.exit(0);
   };

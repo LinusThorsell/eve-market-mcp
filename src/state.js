@@ -5,8 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { compatibilityDate, time, UserError } from './config.js';
 
-const esiConcurrency = 6;
-const backgroundConcurrency = 4;
+export const esiConcurrency = 6;
+export const backgroundConcurrency = 4;
 export const esiStartInterval = 300;
 const publicKey = (key) => key.startsWith('public:') || key.startsWith('sde:') || key.startsWith('market-index:');
 const cacheObjects = ['state', 'request_queue', 'request_permit', 'request_pace', 'static_lease', 'market_history_index',

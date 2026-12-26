@@ -55,6 +55,13 @@ export function config() {
   }
   const margin = Number(process.env.EVE_SNAPSHOT_MARGIN_SECONDS ?? 20);
   if (!Number.isFinite(margin) || margin < 0 || margin > 120) throw new UserError('EVE_SNAPSHOT_MARGIN_SECONDS must be between 0 and 120.');
+  const valkeyUrl = process.env.EVE_VALKEY_URL?.trim();
+  if (valkeyUrl) {
+    const url = URL.parse(valkeyUrl);
+    if (!url?.hostname || !['valkey:', 'valkeys:', 'redis:', 'rediss:'].includes(url.protocol)) {
+      throw new UserError('Set EVE_VALKEY_URL to a Valkey connection URL such as valkey://127.0.0.1:6379.');
+    }
+  }
 
   return {
     clientId,
@@ -63,6 +70,7 @@ export function config() {
     trackTrades: process.env.EVE_TRADE_TRACKING !== 'false',
     marketRegions,
     snapshotMargin: margin * time.second,
+    valkeyUrl,
     corporationDivision: division ? Number(division) : undefined,
     userAgent: `${name}/${version} (${contact})`,
   };

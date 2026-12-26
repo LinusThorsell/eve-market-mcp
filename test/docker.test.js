@@ -66,6 +66,7 @@ if (command === 'container' && subcommand === 'inspect' && flag === '--format') 
   else if (template === '{{.State.Running}}') console.log('true');
   else if (template.includes('.Mounts')) console.log(${JSON.stringify(mount)});
   else if (template.includes('.RestartPolicy')) console.log('unless-stopped');
+  else if (template.includes('.NetworkMode')) console.log('eve-market-net');
   else if (template.includes('.LogConfig')) console.log('local\\nmax-size=10m\\nmax-file=3');
   else if (template === '{{.Name}}') console.log('/eve-market-mcp-old');
   else if (template.includes('.State.Health.Status')) console.log('running ${outcome}');
@@ -86,7 +87,8 @@ if (command === 'container' && subcommand === 'inspect' && flag === '--format') 
       const stderr = openSync(errors, 'w');
       let result;
       try {
-        result = spawnSync('bash', [join(directory, 'docker/update.sh')], {
+        const args = outcome === 'healthy' ? ['--network', 'eve-market-cache'] : [];
+        result = spawnSync('bash', [join(directory, 'docker/update.sh'), ...args], {
           env: { ...process.env, PATH: `${directory}/bin:${directory}:${process.env.PATH}` },
           stdio: ['ignore', stdout, stderr], timeout: 15_000,
         });
@@ -110,6 +112,7 @@ if (command === 'container' && subcommand === 'inspect' && flag === '--format') 
         ? 'type=bind,source=/data/eve-market,target=/var/lib/eve-market'
         : 'type=volume,source=eve-market-state,target=/var/lib/eve-market');
       assert.deepEqual(create.slice(create.indexOf('--restart'), create.indexOf('--restart') + 4), ['--restart', 'unless-stopped', '--env-file', '.env.docker']);
+      assert.equal(create[create.indexOf('--network') + 1], outcome === 'healthy' ? 'eve-market-cache' : 'eve-market-net');
       assert.deepEqual(create.slice(create.indexOf('--log-driver'), -1), ['--log-driver', 'local', '--log-opt', 'max-size=10m', '--log-opt', 'max-file=3']);
       assert.deepEqual(stop, ['stop', old]);
       assert.equal(backUp[1], old);

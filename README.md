@@ -61,6 +61,24 @@ Run this from your project checkout on the Docker host after updating the source
 
 The updater builds from the local working tree and verifies the image before stopping the existing `eve-market-mcp` container. It reads `.env.docker` and reuses the current state bind mount or Docker volume, logging options, and restart policy. It keeps the old container stopped as a backup and restores it if the replacement fails its health check. The script uses Bash and `flock` on the Docker host.
 
+### Use Valkey for the market cache
+
+The worker and MCP clients can share a memory-only Valkey instance for public order pages and the ESI request queue. Completed regional snapshots, historical market data, wallet records, credentials, and ESI backoffs stay in SQLite. Set the same `EVE_VALKEY_URL` for all processes sharing the state directory. Every process uses the SQLite cache and scheduler when the URL is unset.
+
+On Docker, put the MCP and Valkey containers on a dedicated network. This example budgets 256 MiB for cache data and allows Valkey to evict order pages while retaining the scheduler. The container has no published host port.
+
+```sh
+docker network create eve-market-net
+docker run -d --name eve-market-valkey --restart unless-stopped \
+  --network eve-market-net --memory 384m --memory-swap 384m --tmpfs /data \
+  valkey/valkey:9.2.2 valkey-server --save "" --appendonly no \
+  --maxmemory 256mb --maxmemory-policy volatile-lru
+```
+
+Set `EVE_VALKEY_URL=valkey://eve-market-valkey:6379` in `.env.docker`, then run `./docker/update.sh --network eve-market-net`. Later updates reuse the container's primary network. For local stdio, set `EVE_VALKEY_URL` in `.env` and use a reachable Valkey endpoint.
+
+`eve_health` reports the active backend and whether the queue is reachable. If Valkey is down, reads that need new ESI requests return a retryable error and resume when it returns. Scans can still use the last complete regional snapshot within its retention window.
+
 ## Set up without Docker
 
 Install Node.js 24 or newer on Linux or macOS, then run these commands from this directory.
@@ -243,7 +261,7 @@ See the [v0.7.1 release report](docs/v0.7.1-release.md) for stabilization change
 - Fresh ESI and static-data cache reads skip the network queue. The shared ESI queue reserves two of its six request slots for foreground work and coalesces identical requests. The server pauses on low budgets, `420`, `429`, and upstream failures, honoring `Retry-After` and CCP’s error reset. If ESI indicates an access ban, the app pauses upstream requests and directs you to CCP support. [ESI rate limiting](https://developers.eveonline.com/docs/services/esi/rate-limiting/) · [ESI access](https://developers.eveonline.com/docs/services/esi/overview/)
 - Tool failures include a machine-readable error code, retry details when available, and a trace ID. `eve_health` reports local handler, cache, queue, database and upstream timings. Compare these with the caller’s elapsed time to assess the MCP tunnel and client overhead.
 
-Run `npm test` for offline tests of the MCP tools, cache, limits, and SSO token handling.
+Run `npm test` for offline tests of the MCP tools, cache, limits, and SSO token handling. Set `EVE_TEST_VALKEY_URL` to an empty, dedicated Valkey instance to include the Valkey integration test.
 
 The state mount also holds `public-cache.sqlite`. Completed regional snapshots, wallet history, credentials, and ESI cooldowns use full SQLite durability in `state.sqlite`. SQLite versions with the WAL-reset fix use WAL on the local state mount. Other versions use a full-durability rollback journal. Keep the whole state directory when moving between containers on the same host. [SQLite WAL](https://sqlite.org/wal.html)
 
