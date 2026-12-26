@@ -267,9 +267,12 @@ export class Esi {
       this.metrics?.count(`esi_http_${response.status}_responses`);
       const checked = Date.now();
       if (response.status !== 200 && !(response.status === 304 && cached)) {
+        const historyRejection = response.status === 400 && history && /^\/markets\/\d+\/history\/$/.test(url.pathname);
+        const nonTradable = historyRejection
+          && (await response.json().catch(() => null))?.error === 'Type not tradable on market!';
         let body = '';
         if (response.status === 403 || response.status === 420) body = await response.text().catch(() => '');
-        else await response.body?.cancel().catch(() => {});
+        else if (!historyRejection) await response.body?.cancel().catch(() => {});
         if ((response.status === 403 && !token) || /support\.eveonline\.com|\bbanned\b/i.test(body)) {
           this.pause(null, 'ESI access was refused. Check CCP’s response or contact EVE Support before resuming the app.');
         }
@@ -285,7 +288,8 @@ export class Esi {
           const detail = reason ? `CCP reported “${reason}”.` : roleHint;
           message = `ESI returned HTTP 403 for ${url.pathname}. ${detail} Another request can be sent after ${new Date(expires).toISOString()}.`;
         }
-        const code = response.status === 404 ? 'ESI_NOT_FOUND'
+        if (nonTradable) message = 'ESI reports this item type is not tradable on the regional market.';
+        const code = response.status === 404 || nonTradable ? 'ESI_NOT_FOUND'
           : [401, 403].includes(response.status) ? 'MISSING_PERMISSION' : 'ESI_UPSTREAM';
         this.metrics?.error(code);
         this.store.set(`${key}:failure`, { message, expires, code, status: response.status }, expires);

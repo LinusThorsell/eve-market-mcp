@@ -65,6 +65,38 @@ test('shares fresh results across clients and sends only a conditional fetch aft
   assert.equal(requests, 2);
 });
 
+test('history enrichment records non-tradable types and continues through the batch', async (t) => {
+  const { state, peer } = fixture(t);
+  const region = 10000002;
+  const requests = [];
+  const fetcher = async (url) => {
+    const type = Number(url.searchParams.get('type_id'));
+    requests.push(type);
+    t.mock.timers.tick(time.second);
+    if (type === 62593) return Response.json({ error: 'Type not tradable on market!' }, { status: 400 });
+    if (type === 35) return Response.json({ error: 'Invalid request' }, { status: 400 });
+    return Response.json([{ date: '2026-12-20', average: 5, volume: 100 }], {
+      headers: { Expires: new Date(start + time.day).toUTCString() },
+    });
+  };
+  const config = { userAgent: contact };
+  const market = new Market(new Esi(config, state, null, fetcher), null, null, state);
+  const { index } = new Scanner(market, null, null, null);
+  index.start(region, [{ type_id: 62593 }, { type_id: 34 }], null);
+  await index.jobs.get(region).done;
+
+  assert.deepEqual(requests, [62593, 34]);
+  assert.equal(state.marketHistoryEntry(region, 62593).status, 'missing');
+  assert.equal(state.marketHistoryEntry(region, 34).status, 'available');
+  assert.equal(index.status(region).update.last_error, null);
+
+  const other = new Market(new Esi(config, peer, null, fetcher), null, null, peer);
+  await assert.rejects(() => other.history({ region_id: region, type_id: 62593 }),
+    { code: 'ESI_NOT_FOUND', retryable: false, context: { path: '/markets/10000002/history/', cached: true, http_status: 400 } });
+  assert.deepEqual(requests, [62593, 34]);
+  await assert.rejects(() => other.history({ region_id: region, type_id: 35 }), { code: 'ESI_UPSTREAM' });
+});
+
 test('shares static records and revalidates the latest release with its ETag', async (t) => {
   const { state, peer } = fixture(t);
   const config = { userAgent: contact };
